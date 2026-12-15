@@ -2017,7 +2017,7 @@ try {
   // from an id and a relative name the store already checked, so no mod decides
   // where its bytes land.
   await stageOk('seed mods', async () => {
-    if (!modsOn) { log('  mods=0: no mods, and no import row'); return 0; }
+    if (!modsOn) { window.isaacTitleLogoModSeeded = false; log('  mods=0: no mods, and no import row'); return 0; }
     // Issue #42: arm the unfinished-boot mod mark only once Wasm & core assets have
     // loaded and mods are actually about to seed (never before network/Wasm boot).
     if (typeof hooks.onModsSeeding === 'function') { try { await hooks.onModsSeeding(); } catch { /* ignore */ } }
@@ -2085,18 +2085,48 @@ try {
     // (mods.mjs createModScan); ?modscan=0 leaves the layer with its own short list.
     // Issue #39: never let an unexpected IndexedDB error emit `TRAP in seed mods:` or
     // pop up the fatal error overlay; degrade gracefully and keep booting cleanly.
+    let modFileCount = 0;
     try {
       const r = await seedMods(modDb, seed, log, { sentinel: !modBrowser, scan: params.get('modscan') === '0' ? null : createModScan() });
+      modFileCount = r.files;
       log(`  ${r.mods} mod(s), ${r.files} file(s), ${(r.bytes / 1048576).toFixed(2)} MB`
         + (r.off ? `, ${r.off} off` : '') + (r.state ? `, ${r.state} state file(s)` : '')
         + (r.skipped ? `, ${r.skipped} skipped` : '')
         + (r.corrupt && r.corrupt.length ? `, ${r.corrupt.length} unreadable` : '')
         + (luaFiles ? `, ${luaFiles} lua into MEMFS` : ''));
-      return r.files;
     } catch (e) {
       log(`[mods] mod seeding skipped (${e && e.message || e}); continuing boot cleanly`);
-      return 0;
     }
+
+    // Feed the replacement through Isaac's normal resource/mod loader so the
+    // native menu draws it as its own logo texture. A page overlay remains as a
+    // fallback when this asset cannot be loaded or mods are disabled.
+    let titleLogoFiles = 0;
+    try {
+      const response = await fetch(new URL('./newlogo.png', document.baseURI));
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const logoBytes = new Uint8Array(await response.arrayBuffer());
+      const enc = new TextEncoder();
+      const files = [
+        ['metadata.xml', enc.encode('<?xml version="1.0" encoding="UTF-8"?>\\n<metadata>\\n  <name>Browser Title Logo</name>\\n  <directory>browser-title-logo</directory>\\n  <description>Replacement title logo supplied by this browser build.</description>\\n  <version>1</version>\\n</metadata>\\n')],
+        ['main.lua', enc.encode('-- Browser supplied title logo resource override.\\n')],
+        ['resources/gfx/ui/main menu/logo.png', logoBytes],
+      ];
+      const roots = [
+        'c:/isaac/mods/',
+        'c:/isaac/documents/my games/binding of isaac repentance+/mods/',
+      ];
+      for (const root of roots) for (const [rel, bytes] of files) {
+        if (seed(`${root}browser-title-logo/${rel}`, bytes)) titleLogoFiles += 1;
+      }
+      window.isaacTitleLogoModSeeded = titleLogoFiles === files.length * roots.length;
+      modFileCount += titleLogoFiles;
+      log(`[title] native logo resource ${window.isaacTitleLogoModSeeded ? 'seeded' : 'partially seeded'} (${titleLogoFiles}/${files.length * roots.length} files)`);
+    } catch (e) {
+      window.isaacTitleLogoModSeeded = false;
+      log(`[title] native logo resource unavailable; using the page fallback (${e && e.message || e})`);
+    }
+    return modFileCount;
   });
   // --- round 107: packed mods (a catalogue's large ones). Their files are registered
   // by name and size and read in place: the engine asks isaacLazyRanged whether a
