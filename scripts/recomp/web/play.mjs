@@ -64,6 +64,19 @@ const EAGER_ARCHIVES = ['graphics.a', 'config.a', 'fonts.a', 'animations.a', 'ro
 const SAVE_DB = 'isaac-saves', SAVE_STORE = 'files';      // the pipeline's IndexedDB store (boot_web.mjs)
 
 const canvas = $('canvas'), overlay = $('overlay'), playBtn = $('play'), statusEl = $('status'), streamingEl = $('streaming');
+
+// Display the repository's replacement title mark over the game's native title
+// screen. The page canvas remains the game's renderer; this image is a pointer-free
+// layer so it cannot intercept menu input.
+const titleLogo = document.createElement('img');
+titleLogo.id = 'title-logo';
+titleLogo.alt = '';
+titleLogo.decoding = 'async';
+titleLogo.draggable = false;
+titleLogo.hidden = true;
+titleLogo.src = new URL('./newlogo.png', document.baseURI).href;
+titleLogo.style.cssText = 'position:absolute;z-index:5;left:50%;top:23%;width:52%;max-height:25%;height:auto;object-fit:contain;transform:translate(-50%,-50%);pointer-events:none;image-rendering:auto;';
+canvas.closest('#stage')?.appendChild(titleLogo);
 // opt-in chrome (round 51): ?stats=1 shows the live status line, ?saves=1 the
 // saves button; the page is otherwise the game alone, and a click anywhere
 // gives the canvas the keyboard
@@ -1196,6 +1209,7 @@ let lastView = '', stillPolls = 0;
 const watchScreen = () => setInterval(() => {
   // still for two polls running: a pan can hold one position across a single poll
   const screen = readMenuId(), view = menuView();
+  titleLogo.hidden = screen !== 1;
   stillPolls = view === lastView ? stillPolls + 1 : 0;
   const still = stillPolls >= 2;
   lastStill = still;
