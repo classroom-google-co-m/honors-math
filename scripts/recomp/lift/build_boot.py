@@ -63,6 +63,11 @@ EXPORTED_FUNCTIONS = [
     "_isaac_dump_va_ring",
     "_isaac_heap_report",
     "_isaac_module_report",
+    "_isaac_coop_queue_spawn",
+    "_isaac_coop_slot_active",
+    "_isaac_coop_in_run",
+    "_isaac_coop_char_unlocked",
+    "_isaac_coop_start_run",
 ]
 
 
@@ -136,7 +141,10 @@ LDFLAGS = [
     # limit, in Binaryen's own size measure (expression nodes), a part stays a
     # function of its own, is compiled when it is first reached, and is
     # optimised on its own.
-    "-sBINARYEN_EXTRA_PASSES=--one-caller-inline-max-function-size=4000",
+    # Release 34: add --merge-similar-functions (deduplicates C++ template /
+    # luabridge lifted functions >32 KB apart: -5.9 MB raw / -224 KB deflate-9
+    # without changing hot-code optimization) and strip linker metadata sections.
+    "-sBINARYEN_EXTRA_PASSES=--one-caller-inline-max-function-size=2000,--merge-similar-functions,--strip-producers,--strip-target-features",
     # The wasm memory is committed the moment it is created, so INITIAL_MEMORY is
     # resident bytes on every machine that opens the page; growing it later
     # reallocates and copies the whole heap (round 15e: a 200-s play run managed
@@ -161,10 +169,24 @@ LDFLAGS = [
     # Round 97d: 640 MiB again. The codes are smaller (LEB128 token headers:
     # the boot's textures in 28.3 MB, not 35.1) and a kept texture is decoded
     # a 4 MB band at a time, not into one buffer of up to 64 MB.
-    "-sINITIAL_MEMORY=671088640",
-    "-sMAXIMUM_MEMORY=4294967296",
+    # Release 35 (#33/#34): Round 127 detached sound buffers dropped vanilla
+    # guest heap peak from 350 MiB to 88.4 MiB (147.3 MiB across 30-floor
+    # Mother), so the guest arena shrinks from 384 -> 192 MiB and dead address
+    # gaps pack down to GLOBAL_BASE = 208 MiB (0x0d000000, -240 MiB).
+    # INITIAL_MEMORY drops to 256 MiB (module min; desktop play.mjs passes
+    # 384 MiB via -sIMPORTED_MEMORY / Module.wasmMemory while 4 GB mobile
+    # cascades 288 -> 256 MiB) and MAXIMUM_MEMORY clamps to 32,767 pages
+    # (2 GiB - 64 KiB, exact 32-bit V8 kV8MaxWasmMemory32Pages limit).
+    # Release 39 (#41): compact the fixed guest arena from 192 -> 96 MiB
+    # (still above vanilla's 88.4 MiB boot peak post-Round 127) so GLOBAL_BASE
+    # drops to 112 MiB (0x07000000) and INITIAL_MEMORY halves to 128 MiB
+    # (2,048 pages; host statics + stack take only ~4.3 MiB above GLOBAL_BASE).
+    # Desktop play.mjs still passes 384/2047 MiB via -sIMPORTED_MEMORY, while
+    # 2 GB mobile tablets can now instantiate down to 128/256 MiB without OOM.
+    "-sINITIAL_MEMORY=134217728",
+    "-sMAXIMUM_MEMORY=2147418112",
     "-sALLOW_MEMORY_GROWTH=1",
-    "-sGLOBAL_BASE=469762048",
+    "-sGLOBAL_BASE=117440512",
     "-sSTACK_SIZE=1048576",
     "-sASSERTIONS=1",
     "-sENVIRONMENT=node",
@@ -272,6 +294,8 @@ def main():
         LDFLAGS += ["-sJSPI", "-sJSPI_EXPORTS=isaac_run_main,isaac_run_boot",
                     "-sJSPI_IMPORTS=emscripten_sleep,__asyncjs__isaac_yield_js,isaac_fs_lazy_pread_js", "-sSUPPORT_LONGJMP=wasm"]
         LDFLAGS += ["-sENVIRONMENT=web", "-sFORCE_FILESYSTEM=1",
+                    "-sIMPORTED_MEMORY=1",
+                    "-sINCOMING_MODULE_JS_API=ENVIRONMENT,arguments,canvas,dynamicLibraries,elementPointerLock,instantiateWasm,locateFile,monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,onRuntimeInitialized,postRun,preInit,preRun,print,printErr,setStatus,statusMessage,stderr,stdin,stdout,thisProgram,wasm,websocket,wasmMemory",
                     "-sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAP32,FS,ENV",
                     "-sMAX_WEBGL_VERSION=2", "-sMIN_WEBGL_VERSION=2",
                     "-sGL_ENABLE_GET_PROC_ADDRESS=0", "-lGL"]
@@ -287,7 +311,14 @@ def main():
         # gameplay, which is what makes a browser demo of more than a few
         # hundred frames practical at all.
         BOOT_OUT = OUT_LIFT / ("boot-web-fast" if args.web else "boot-fast")
-        LIFT_CFLAGS = ["-O3", "-w", "-DRECOMP_MEM_CHECK=0"]
+        # Release 34: -mllvm -inline-threshold=45 keeps 1-instruction recomp_rt.h
+        # helpers (recomp_popcount8/32, MEMR/W) inlined inside __attribute__((minsize))
+        # cold functions while keeping all 1,391 hot functions at full -O3.
+        LIFT_CFLAGS = ["-O3", "-mllvm", "-inline-threshold=45", "-w", "-DRECOMP_MEM_CHECK=0", "-DRECOMP_CALL_IC=1"]
+        if args.web:
+            # Release 34: drop Emscripten ASSERTIONS=1 runtime checks/strings in
+            # shipping web --fast builds (-55..70 KB off boot.mjs / index.html).
+            LDFLAGS = ["-sASSERTIONS=0" if f == "-sASSERTIONS=1" else f for f in LDFLAGS]
         # Round 58: the host TUs at -O3 too. They were -O1 beside -O3 lifted
         # code, and the host is a quarter to a third of the loading window
         # (the decoders, the GL emulation) and of a play frame.
@@ -352,11 +383,19 @@ def main():
         patched |= set(apply_split_giants(lift_dir))
         # Round 96: the EIP/FS_OFFSET spill and reload lines go last, after the
         # passes whose old text may contain them (lift_patches.apply_call_slim).
-        from lift_patches import apply_call_slim, apply_ret_eip  # noqa: E402
+        from lift_patches import (apply_call_slim, apply_ret_eip,  # noqa: E402
+                                  apply_dead_pending, apply_cold_minsize,
+                                  apply_cold_no_ic)
         patched |= set(apply_call_slim(lift_dir))
         # Round 101: and the one EIP store the host does read goes back, on the
         # ret's own line (the replay after a guest longjmp or a C++ catch).
         patched |= set(apply_ret_eip(lift_dir))
+        # Release 34: strip provably-dead recomp_jmp_pending checks, tag cold
+        # lifted functions with __attribute__((minsize)), and suppress per-site
+        # RECOMP_CALL_IC expansion in cold functions.
+        patched |= set(apply_dead_pending(lift_dir))
+        patched |= set(apply_cold_minsize(lift_dir))
+        patched |= set(apply_cold_no_ic(lift_dir))
         print("lift-patches: %d TU(s) rewritten" % len(patched))
 
     BOOT_OUT.mkdir(parents=True, exist_ok=True)

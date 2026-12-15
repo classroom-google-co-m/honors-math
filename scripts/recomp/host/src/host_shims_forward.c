@@ -37,10 +37,7 @@
 /* ---- argument / result plumbing ---------------------------------------- */
 
 static int gp_ok(uint32_t p, uint32_t n) {
-    if (!p) return 0;
-    if (!isaac_is_guest_va(p)) return 0;
-    if (n && !isaac_is_guest_va(p + n - 1)) return 0;
-    return 1;
+    return p != 0u && isaac_is_guest_range(p, n);
 }
 
 /* A guest pointer that must be readable/writable for n bytes, else the shim
@@ -439,6 +436,21 @@ void imp_kernel32__QueryPerformanceFrequency(CpuState *restrict cpu) {
     }
 }
 
+/* KAGE::GetTimeNs (0x00a68490) fastpath: exact same monotonic QPC tick scaled
+ * to nanoseconds (10 MHz -> 100 ns/tick), skipping QPF + 3 lifted CRT helpers. */
+uint64_t isaac_time_qpc_ns(void) {
+    ++g_qpc_queries;
+    uint64_t t;
+    if (g_time_mode == ISAAC_TIME_WALL) {
+        t = wall_ticks();
+        if (t <= g_qpc_ticks) t = g_qpc_ticks + 1;
+        g_qpc_ticks = t;
+    } else {
+        t = ++g_qpc_ticks;
+    }
+    return (uint64_t)(((double)t / (double)ISAAC_QPF_HZ) * 1000000000.0);
+}
+
 #ifdef ISAAC_WEB
 /* Interactive mode (round 25): the game's pacing Sleep becomes a real
  * wall-clock wait -- a JSPI suspension, so the run proceeds in real time and
@@ -453,7 +465,9 @@ static void sleep_yield_web(uint32_t ms) {
         double t0 = emscripten_get_now();
         emscripten_sleep(ms > 50u ? 50u : ms);
         /* round 97: a main-thread sleep is not work, to the render gate or the present's yield */
-        isaac_render_gate_slept(emscripten_get_now() - t0);
+        double t1 = emscripten_get_now();
+        isaac_audio_clock_seed(t1);
+        isaac_render_gate_slept(t1 - t0);
     }
 }
 #else

@@ -9,7 +9,8 @@
 // read back from the WebGL framebuffer), isaacDone ({mainRc, bootRc, ...}).
 import Module from './boot.mjs';
 import { openModDb, seedMods, putModState, setModEnabled, underMods, isImportMark, disableTarget,
-         listMods, isPacked, createPackStore, createPackedMods, packedIndex, createPackDownloader, createModScan } from './mods.mjs';
+         listMods, isPacked, createPackStore, createPackedMods, packedBudget, packedIndex, createPackDownloader, createModScan,
+         stagePrefetchBudget, createStageTrails, matchFloorPacks } from './mods.mjs';
 import { createPads, createPadGate, rumble } from './gamepad.mjs';
 
 const logEl = document.getElementById('log');
@@ -25,10 +26,17 @@ window.isaacFrames = [];
 window.isaacDone = null;
 window.isaacFrame = 0;     // the host's frame counter, live (round 25: a driver paces key events on it)
 const KEEP_FRAMES = 6;
+const LOG_KEEP_HEAD = 400, LOG_KEEP_TAIL = 3600, LOG_MAX = 5000;
+const logVisible = !!(logEl && !hooks.onLog && !logEl.hidden);
 function log(line) {
-  window.isaacLog.push(String(line));
-  if (hooks.onLog) hooks.onLog(String(line));
-  if (window.isaacLog.length % 50 === 0 || /RESULT|TRAP|frame\]/.test(line)) {
+  const s = String(line);
+  window.isaacLog.push(s);
+  if (window.isaacLog.length > LOG_MAX) {
+    window.isaacLog.splice(LOG_KEEP_HEAD, window.isaacLog.length - LOG_KEEP_HEAD - LOG_KEEP_TAIL,
+      '[isaac] ... older log lines trimmed ...');
+  }
+  if (hooks.onLog) hooks.onLog(s);
+  if (logVisible && (window.isaacLog.length % 50 === 0 || s.indexOf('RESULT') >= 0 || s.indexOf('TRAP') >= 0 || s.indexOf('frame]') >= 0)) {
     logEl.textContent = window.isaacLog.slice(-12).join('\n');
   }
 }
@@ -42,7 +50,7 @@ function log(line) {
 // Two bug reports arrived that way with nothing to go on. Only the lines that
 // name a stop are taken (the routine ones would bury the game's own log), and
 // the out-of-memory line only its first few times.
-const STOP_LINE = /\[isaac\]\[TRAP\]|\[isaac\] =+ STOPPING|\[isaac\] reason:|\[isaac\]\[c\+\+\] (?:throw of \S+ from \S+: no catch|_CxxThrowException|the catch at|__RTDynamicCast)|\[isaac\]\[crt\] (?:_?exit\(|abort\(|std::terminate|ASSERTION|_invalid_parameter)|\[isaac\]\[k32\] (?:UnhandledExceptionFilter|TerminateProcess|WaitForSingleObject| +code 0x| +EXCEPTION_POINTERS)|\[isaac\]\[heap\] (?:OUT OF MEMORY|double free)|\[isaac\]\[lua\] .*(?:exhausted|deeper)/;
+const STOP_LINE = /\[isaac\](?:\[(?:TRAP\]|c\+\+\] (?:throw of \S+ from \S+: no catch|_CxxThrowException|the catch at|__RTDynamicCast)|crt\] (?:_?exit\(|abort\(|std::terminate|ASSERTION|_invalid_parameter)|k32\] (?:UnhandledExceptionFilter|TerminateProcess|WaitForSingleObject| +code 0x| +EXCEPTION_POINTERS)|heap\] (?:OUT OF MEMORY|double free)|lua\] .*(?:exhausted|deeper))| =+ STOPPING| reason:)/;
 let oomLines = 0;
 if (typeof console !== 'undefined' && !console.__isaacWarn) {
   const warn0 = console.warn.bind(console);
@@ -50,8 +58,8 @@ if (typeof console !== 'undefined' && !console.__isaacWarn) {
     warn0(...args);
     try {
       const s = typeof args[0] === 'string' ? args[0] : '';
-      if (!s || !STOP_LINE.test(s)) return;
-      if (/OUT OF MEMORY/.test(s) && ++oomLines > 4) return;
+      if (!s || s.indexOf('[isaac]') < 0 || !STOP_LINE.test(s)) return;
+      if (s.indexOf('OUT OF MEMORY') >= 0 && ++oomLines > 4) return;
       for (const l of s.split('\n')) log(l);
     } catch (e) { /* the log never stops the game */ }
   };
@@ -96,15 +104,134 @@ const params = new URLSearchParams(location.search);
 for (const [k, v] of Object.entries((hooks && hooks.params) || {})) {
   if (!params.has(k)) params.set(k, String(v));
 }
+const rawInstantiateWasm = hooks.instantiateWasm;
+let guestResumeWaiters = [];
+window.isaacGuestPaused = false;
+window.isaacSetGuestPaused = (paused) => {
+  const next = !!paused;
+  if (window.isaacGuestPaused === next) return;
+  window.isaacGuestPaused = next;
+  if (next) {
+    if (typeof releasePhysicalKeys === 'function') releasePhysicalKeys();
+  } else if (guestResumeWaiters.length) {
+    const waiters = guestResumeWaiters;
+    guestResumeWaiters = [];
+    for (const fn of waiters) { try { fn(); } catch { /* gone */ } }
+  }
+};
+function wrapYieldImport(info) {
+  const env = info && info.env;
+  if (!env || !env.__asyncjs__isaac_yield_js || typeof WebAssembly === 'undefined' || typeof WebAssembly.Suspending !== 'function') return;
+  env.__asyncjs__isaac_yield_js = new WebAssembly.Suspending(async (work) => {
+    if (window.isaacGuestPaused) {
+      await new Promise((resolve) => {
+        if (!window.isaacGuestPaused) resolve();
+        else guestResumeWaiters.push(resolve);
+      });
+      return 1;
+    }
+    let waited = 1;
+    const M = m || cfg;
+    const lowRamYield = Number(cfg.ENV && cfg.ENV.ISAAC_LOW_RAM) >= 1;
+    const mcRun = M.isaacYieldMcRun | 0;
+    if (typeof document !== 'undefined' && document.hidden) {
+      M.isaacYieldMcRun = 0;
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+    } else if (typeof requestAnimationFrame === 'function' && (work < 15 || lowRamYield || mcRun >= 1)) {
+      // Issue #40: never spin indefinitely in MessageChannel when slow mobile
+      // frames exceed 15 ms — always yield to rAF on low-RAM devices and cap
+      // consecutive MessageChannel yields at 1 so the compositor & touch queue run.
+      M.isaacYieldMcRun = 0;
+      let rafTs = 0, timedOut = false;
+      await new Promise((resolve) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          timedOut = true;
+          M.isaacYieldNoRaf = (M.isaacYieldNoRaf | 0) + 1;
+          if (typeof window !== 'undefined') window.isaacYieldNoRaf = M.isaacYieldNoRaf;
+          resolve();
+        }, 250);
+        requestAnimationFrame((ts) => { rafTs = ts; });
+        requestAnimationFrame(() => { if (done) return; done = true; clearTimeout(timer); resolve(); });
+      });
+      if (!timedOut && rafTs > 0) {
+        if (M.isaacRafLast > 0) {
+          const rdt = rafTs - M.isaacRafLast;
+          if (rdt >= 1.5 && rdt <= 25.0) {
+            M.isaacRafPeriod = M.isaacRafPeriod > 0 ? (M.isaacRafPeriod * 0.8 + rdt * 0.2) : rdt;
+            if (rdt < 14.0) M.isaacHighHz = (M.isaacHighHz | 0) + 1;
+            else if (rdt >= 14.5) M.isaacHighHz = 0;
+          }
+        }
+        M.isaacRafLast = rafTs;
+        let period = M.isaacRafPeriod || 0;
+        if ((M.isaacHighHz | 0) >= 4 && period > 0 && period < 14.0) {
+          const STEP = 1000.0 / 60.0;
+          if (!(M.isaacNextPresentTs > 0) || rafTs - M.isaacNextPresentTs > 60.0 || M.isaacNextPresentTs - rafTs > 60.0) {
+            M.isaacNextPresentTs = rafTs + STEP;
+          } else {
+            let guard = 0;
+            while (rafTs + period * 0.5 < M.isaacNextPresentTs && guard++ < 8) {
+              const prevTs = rafTs;
+              await new Promise((resolve) => {
+                let done2 = false;
+                const t2 = setTimeout(() => { if (done2) return; done2 = true; resolve(); }, 100);
+                requestAnimationFrame((ts2) => {
+                  if (done2) return;
+                  done2 = true;
+                  clearTimeout(t2);
+                  rafTs = ts2;
+                  const stepDt = ts2 - prevTs;
+                  if (stepDt >= 1.5 && stepDt <= 25.0) {
+                    M.isaacRafPeriod = M.isaacRafPeriod * 0.75 + stepDt * 0.25;
+                    period = M.isaacRafPeriod;
+                    if (stepDt >= 14.5) M.isaacHighHz = 0;
+                  }
+                  resolve();
+                });
+              });
+              if (rafTs <= prevTs) break;
+            }
+            M.isaacRafLast = rafTs;
+            M.isaacNextPresentTs += STEP;
+            if (rafTs - M.isaacNextPresentTs > STEP) M.isaacNextPresentTs = rafTs + STEP;
+          }
+        } else {
+          M.isaacNextPresentTs = 0;
+        }
+      }
+    } else {
+      waited = 0;
+      M.isaacYieldMcRun = mcRun + 1;
+      if (!M.isaacYieldChannel) M.isaacYieldChannel = new MessageChannel();
+      await new Promise((resolve) => {
+        M.isaacYieldChannel.port1.onmessage = () => { resolve(); };
+        M.isaacYieldChannel.port2.postMessage(0);
+      });
+    }
+    return waited;
+  });
+}
 const cfg = {
   canvas: document.getElementById('canvas'),
   print: log,
   printErr: log,
-  instantiateWasm: hooks.instantiateWasm,     // round 34: the shipping page streams the module with a progress bar
+  instantiateWasm: rawInstantiateWasm ? (info, receive) => {
+    wrapYieldImport(info);
+    return rawInstantiateWasm(info, receive);
+  } : undefined,     // round 34: the shipping page streams the module with a progress bar
   preRun: [() => {
     // a live page (ISAAC_YIELD=1) with no budget plays until it is closed
     cfg.ENV.ISAAC_MAX_FRAMES = params.get('frames') || (params.get('ISAAC_YIELD') === '1' ? '100000000' : '5');
     cfg.ENV.ISAAC_LOG_TIME = '1';
+    try {
+      const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
+      const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+      if (dm > 0 && dm <= 2) cfg.ENV.ISAAC_LOW_RAM = '2';
+      else if ((dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua)) cfg.ENV.ISAAC_LOW_RAM = '1';
+    } catch (e) { /* desktop defaults */ }
     for (const [k, v] of params) if (k.startsWith('ISAAC_')) cfg.ENV[k] = v;
   }],
 };
@@ -115,16 +242,53 @@ const cfg = {
 const pads = createPads(() => (typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : []), { memoMs: 2, idleMs: 500 });
 // a page menu that has the pad (play.mjs: EDIT FILE, the mods menus) shows the game a resting one
 const padGates = [createPadGate(), createPadGate(), createPadGate(), createPadGate()];
+const padGateDirty = [false, false, false, false];
+let padIdleFrame = -1;
+const mergedPadState = (slot) => {
+  const local = pads.state(slot);
+  if (local) return local;
+  const vp = window.isaacVirtualPads;
+  return vp && vp.count() > 0 ? vp.stateFor(slot) : null;
+};
 cfg.isaacPadState = (slot) => {
+  const fr = window.isaacFrame | 0;
+  const vp = window.isaacVirtualPads;
+  const hasRemote = !!(vp && vp.count() > 0);
+  if (hasRemote) padIdleFrame = -1;
+  if (fr > 0 && fr === padIdleFrame) return null;
+  const s = slot & 3;
+  const st = mergedPadState(slot);
+  if (!st) {
+    if (padGateDirty[s]) { padGates[s](null, false); padGateDirty[s] = false; }
+    if (!hasRemote && s === 0 && fr > 0) {
+      for (let i = 1; i < 4; i++) if (padGateDirty[i]) { padGates[i](null, false); padGateDirty[i] = false; }
+      padIdleFrame = fr;
+    }
+    return null;
+  }
+  padIdleFrame = -1;
+  padGateDirty[s] = true;
   const captured = typeof window.isaacPadCaptured === 'function' && !!window.isaacPadCaptured();
-  return padGates[slot & 3](pads.state(slot), captured);
+  return padGates[s](st, captured);
 };
 window.isaacPadReader = pads;
-cfg.isaacPadRumble = (slot, left, right) => { rumble(pads.pad(slot), left, right); };
-window.isaacPads = () => ({ count: pads.count(), slots: [0, 1, 2, 3].map((i) => pads.state(i)) });
+window.isaacPadWake = () => { pads.wake(); padIdleFrame = -1; };
+cfg.isaacPadRumble = (slot, left, right) => {
+  const local = pads.pad(slot);
+  if (local) { rumble(local, left, right); return; }
+  const vp = window.isaacVirtualPads;
+  const peer = vp && vp.count() > 0 ? vp.peerAt(slot) : null;
+  if (peer && typeof window.isaacVirtualPadRumble === 'function') window.isaacVirtualPadRumble(peer.peerId, left, right);
+};
+window.isaacPads = () => {
+  const localCount = pads.count();
+  const vp = window.isaacVirtualPads;
+  const remoteCount = vp ? vp.count() : 0;
+  return { count: Math.min(4, localCount + remoteCount), localCount, remoteCount, slots: [0, 1, 2, 3].map((i) => mergedPadState(i)) };
+};
 if (typeof window.addEventListener === 'function') {
-  window.addEventListener('gamepadconnected', (e) => { pads.wake(); log(`[pad] ${e.gamepad.id} connected (browser pad ${e.gamepad.index})`); });
-  window.addEventListener('gamepaddisconnected', (e) => { pads.wake(); log(`[pad] ${e.gamepad.id} disconnected`); });
+  window.addEventListener('gamepadconnected', (e) => { pads.wake(); padIdleFrame = -1; log(`[pad] ${e.gamepad.id} connected (browser pad ${e.gamepad.index})`); });
+  window.addEventListener('gamepaddisconnected', (e) => { pads.wake(); padIdleFrame = -1; log(`[pad] ${e.gamepad.id} disconnected`); });
 }
 let lazyReads = 0, lazyBytes = 0;
 // round 107: the packed mods of this boot (mods.mjs createPackedMods), set up by 'register packed mods'
@@ -180,6 +344,70 @@ const persistOn = params.get('persist') !== '0';
 const modsOn = params.get('mods') !== '0';
 let modDb = null;
 const SAVE_DB = 'isaac-saves', SAVE_STORE = 'files';
+const SAVE_BAK_PREFIX = '__backup__:';
+const SAVE_LS_PREFIX = 'isaac-save-bak-';
+const SAVE_LS_MAX = 65536;
+const SAVE_MAGIC = 'ISAACNGSAVE0';
+const PERSIST_SAVE_RE = /(?:^|\/)(?:rep\+?|rep_)?persistentgamedata([123])\.dat$/i;
+function persistentSaveSlot(key, src) {
+  const name = String(src || key || '').replace(/\\/g, '/');
+  if (/(?:^|\/)save_backups\//i.test(name)) return null;
+  const match = PERSIST_SAVE_RE.exec(name);
+  return match ? match[1] : null;
+}
+function isValidPersistentSave(bytes) {
+  if (!bytes || !ArrayBuffer.isView(bytes) || bytes.byteLength < 16) return false;
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < SAVE_MAGIC.length; i++) if (u[i] !== SAVE_MAGIC.charCodeAt(i)) return false;
+  return true;
+}
+function b64encSave(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  return btoa(s);
+}
+function b64decSave(str) {
+  const bin = atob(str), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+let storagePersistAsked = false;
+function requestPersistentStorage() {
+  if (storagePersistAsked) return;
+  storagePersistAsked = true;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch (e) { /* best effort */ }
+}
+function mirrorSaveToLocalStorage(slot, key, src, bytes) {
+  if (!slot || !bytes || bytes.byteLength > SAVE_LS_MAX) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(SAVE_LS_PREFIX + slot, JSON.stringify({ key, src: src || '', b64: b64encSave(bytes), ts: Date.now() }));
+  } catch (e) { /* quota or private mode */ }
+}
+function clearSaveMirror(slot) {
+  if (!slot) return;
+  try { if (typeof localStorage !== 'undefined') localStorage.removeItem(SAVE_LS_PREFIX + slot); } catch (e) { /* no storage */ }
+}
+function readSaveMirrors() {
+  const out = [];
+  if (typeof localStorage === 'undefined') return out;
+  for (const slot of ['1', '2', '3']) {
+    try {
+      const raw = localStorage.getItem(SAVE_LS_PREFIX + slot);
+      if (!raw) continue;
+      const doc = JSON.parse(raw);
+      if (!doc || typeof doc.key !== 'string' || typeof doc.b64 !== 'string') continue;
+      const bytes = b64decSave(doc.b64);
+      if (!isValidPersistentSave(bytes)) continue;
+      out.push({ slot, key: doc.key, src: doc.src || '', bytes });
+    } catch (e) { /* ignore malformed mirror */ }
+  }
+  return out;
+}
 // Round 86c: a database can exist at this version without the store in it --
 // `indexedDB.open(name)` with no version makes an empty one, and an interrupted
 // upgrade can leave one behind. After that `open(name, 1)` never fires
@@ -193,7 +421,11 @@ function openSaveDb() {
       const db = req.result;
       if (!db.objectStoreNames.contains(SAVE_STORE)) db.createObjectStore(SAVE_STORE);
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => { try { db.close(); } catch (e) {} if (saveDb === db) saveDb = null; };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
   return new Promise((resolve, reject) => {
@@ -250,27 +482,71 @@ function modKeyTaken(key, take) {
 }
 function flushSaves() {
   if (!saveDb || !persistPending.length) return;
-  const tx = saveDb.transaction(SAVE_STORE, 'readwrite'), st = tx.objectStore(SAVE_STORE);
+  let tx, st;
+  try {
+    tx = saveDb.transaction(SAVE_STORE, 'readwrite');
+    st = tx.objectStore(SAVE_STORE);
+  } catch (e) {
+    log(`  save store transaction FAILED: ${e.message}`);
+    return;
+  }
   for (const p of persistPending.splice(0)) {
+    const slot = persistentSaveSlot(p.key, p.src);
+    if (slot) {
+      if (p.bytes) {
+        if (!isValidPersistentSave(p.bytes)) {
+          log(`  [saves] REFUSED corrupt/truncated write to ${p.key} (${p.bytes.byteLength} bytes)`);
+          continue;
+        }
+        // Issue #38: atomically preserve previous valid save in rolling backup before overwrite
+        const prevReq = st.get(p.key);
+        prevReq.onsuccess = () => {
+          const prev = prevReq.result;
+          if (prev && prev.bytes && isValidPersistentSave(prev.bytes)) {
+            st.put({ src: prev.src || '', bytes: prev.bytes }, SAVE_BAK_PREFIX + p.key);
+          }
+          st.put({ src: p.src, bytes: p.bytes }, p.key);
+        };
+        prevReq.onerror = () => { st.put({ src: p.src, bytes: p.bytes }, p.key); };
+        mirrorSaveToLocalStorage(slot, p.key, p.src, p.bytes);
+        requestPersistentStorage();
+      } else {
+        st.delete(p.key);
+        st.delete(SAVE_BAK_PREFIX + p.key);
+        clearSaveMirror(slot);
+      }
+      continue;
+    }
     if (p.bytes) st.put({ src: p.src, bytes: p.bytes }, p.key); else st.delete(p.key);
   }
   tx.onerror = () => log(`  save store write FAILED: ${tx.error}`);
 }
 function readSaves() {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (!saveDb) { resolve([]); return; }
     const out = [];
-    const req = saveDb.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).openCursor();
+    const tx = saveDb.transaction(SAVE_STORE, 'readonly');
+    const req = tx.objectStore(SAVE_STORE).openCursor();
     req.onsuccess = () => {
       const c = req.result;
       if (!c) { resolve(out); return; }
-      out.push({ key: c.key, src: c.value.src, bytes: c.value.bytes });
+      out.push({ key: String(c.key), src: c.value && c.value.src, bytes: c.value && c.value.bytes });
       c.continue();
     };
-    req.onerror = () => resolve(out);
+    req.onerror = () => reject(req.error || new Error('save cursor error'));
+    tx.onerror = () => reject(tx.error || new Error('save read transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('save read transaction aborted'));
   });
 }
 window.isaacSaveStats = () => ({ persisted, unlinked, pending: persistPending.length });
+window.isaacSaveGuard = {
+  isValidPersistentSave,
+  persistentSaveSlot,
+  readSaveMirrors,
+  flushSaves,
+  saveDbActive: () => !!saveDb,
+  storagePersistAsked: () => storagePersistAsked,
+};
 let preads = 0, preadBytes = 0;
 // Round 41: a fetched body is copied into the wasm heap and then DETACHED
 // (ArrayBuffer.prototype.transfer(0) frees the backing store at once). A run
@@ -318,6 +594,48 @@ let trailShipped = false;                                 // the trail came with
 const READER_WORKER = `
 const cache = new Map(), inflight = new Map(), done = new Set();
 let jobs = [], ji = 0, budget = 0, held = 0, inflightBytes = 0, parallel = 4, prefetched = 0, ahead = 0;
+// Release 32: per-floor opportunistic prefetch state. stageKeys tracks cached
+// windows owned by the current floor (evicted first when a new floor arrives),
+// stageCtls holds AbortControllers for abortable in-flight stage fetches, and
+// recentByFile mirrors host_shims_fs.c's 32-slot per-file LRU so revisited
+// floors still prefetch windows that C evicted while skipping hot ones.
+const stageKeys = new Set(), stageCtls = new Map(), recentByFile = new Map();
+let stageJobs = [], sji = 0, stageBudget = 0, stageHeld = 0, stageInflightBytes = 0, stageParallel = 2, stageGen = 0;
+let stagePrefetched = 0, stageHits = 0, stageEvicted = 0, stageAborted = 0, stageSeen = false, urgentActive = 0;
+function markRecent(k) {
+  const sep = k.indexOf('@');
+  const src = sep >= 0 ? k.slice(0, sep) : k;
+  let ring = recentByFile.get(src);
+  if (!ring) { ring = []; recentByFile.set(src, ring); }
+  const idx = ring.indexOf(k);
+  if (idx >= 0) ring.splice(idx, 1);
+  ring.push(k);
+  if (ring.length > 32) ring.shift();
+}
+function isRecent(k) {
+  const sep = k.indexOf('@');
+  const src = sep >= 0 ? k.slice(0, sep) : k;
+  const ring = recentByFile.get(src);
+  return !!(ring && ring.indexOf(k) >= 0);
+}
+function emitStageStat() {
+  if (!stageSeen) return;
+  postMessage({ stageStat: { prefetched: stagePrefetched, hits: stageHits, evicted: stageEvicted,
+    aborted: stageAborted, heldBytes: stageHeld, cached: stageKeys.size,
+    queued: Math.max(0, stageJobs.length - sji), budget: stageBudget, gen: stageGen } });
+}
+function abortStageForUrgent() {
+  let changed = false;
+  for (const [k, entry] of Array.from(stageCtls.entries())) {
+    if ((inflight.get(k) | 0) > 0) continue;
+    stageCtls.delete(k);
+    stageAborted += 1;
+    changed = true;
+    if (entry.gen === stageGen && entry.job) stageJobs.splice(sji, 0, entry.job);
+    try { entry.ctl.abort(); } catch (e2) { /* gone */ }
+  }
+  if (changed) emitStageStat();
+}
 // round 96d: the cap is on downloads; a window waiting only for its decode (a
 // Vorbis window's is asynchronous and slow to answer) holds no slot
 let fetching = 0;
@@ -372,7 +690,7 @@ function keepDecoded(key, w) {
 function decodedHit(key, need) {
   if (!key) return Promise.resolve(null);
   return decodedReady.then((on) => !on ? null : caches.open(decodedCache.name).then((c) =>
-    c.match(key).then((r) => (r ? r.arrayBuffer() : null)).then((b) => {
+    c.match(key).then((r) => (r ? bodyBuffer(r) : null)).then((b) => {
       if (!b) return null;
       if (b.byteLength >= need) return b;
       c.delete(key).catch(() => {});
@@ -462,11 +780,16 @@ function addHelpers(n) {
     helpers.push(h);
   }
 }
-function start(key, url, len, why, want) {
+function start(key, url, len, why, want, stageJob) {
+  const isStage = why === 'stage', gen = stageGen;
+  const ctl = isStage && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (ctl) stageCtls.set(key, { ctl, gen, job: stageJob || null });
   inflight.set(key, want | 0); held += len; inflightBytes += len;
+  if (isStage) { stageHeld += len; stageInflightBytes += len; }
   fetching += 1;
   let fetched = false;
   const landed = () => { if (!fetched) { fetched = true; fetching -= 1; pump(); } };
+  const isAborted = () => !!(ctl && ctl.signal.aborted);
   // round 70: a portable build points several windows at one large chunk and puts
   // the byte range in the fragment, which no server ever sees. A host that ignores
   // Range sends the whole chunk, so the body is cut to size here.
@@ -508,6 +831,7 @@ function start(key, url, len, why, want) {
     url = url.slice(0, h);
     init = { headers: { Range: 'bytes=' + want0 + '-' + want1 } };
   }
+  const fetchInit = ctl ? (init ? Object.assign({}, init, { signal: ctl.signal }) : { signal: ctl.signal }) : init;
   // Round 83: one fetch that fails must not end the run. A read that comes back
   // empty returns -1 to the engine, which traps -- and the window that did this
   // was answered correctly the moment it was asked again, so it was a blip: a
@@ -517,9 +841,11 @@ function start(key, url, len, why, want) {
   const tries = async () => {
     let last = null;
     for (let a = 0; a < 3; a++) {
+      if (isAborted()) throw new Error('aborted');
       if (a) await new Promise((res) => setTimeout(res, 120 * a * a));
+      if (isAborted()) throw new Error('aborted');
       try {
-        const r = await fetch(url, init);
+        const r = await fetch(url, fetchInit);
         if (r.ok) {
           // the host's own answer says which file it thinks it is serving. The
           // total is read by hand: a regex would need backslashes, and see above.
@@ -546,11 +872,14 @@ function start(key, url, len, why, want) {
         }
         last = 'HTTP ' + r.status;
         if (r.body) await r.body.cancel().catch(() => {});
-      } catch (e) { last = (e && e.message) || 'fetch failed'; }
+      } catch (e) {
+        if (isAborted()) throw e;
+        last = (e && e.message) || 'fetch failed';
+      }
     }
-    if (want0 < 0) throw new Error(last || 'fetch failed');
+    if (isAborted() || want0 < 0) throw new Error(last || 'fetch failed');
     // no range this time: the whole chunk, cut here
-    const r = await fetch(url);
+    const r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
     if (!r.ok) {
       if (r.body) await r.body.cancel().catch(() => {});
       throw new Error('whole chunk: HTTP ' + r.status);
@@ -579,19 +908,43 @@ function start(key, url, len, why, want) {
     // chunk's own start, then cut out the window
     else if (buf && want0 >= 0 && buf.byteLength > want1 - want0 + 1) buf = unscramble(buf, at >= 0 ? at - want0 : -1).slice(want0, want1 + 1);
     else if (buf && at >= 0) buf = unscramble(buf, at);
+    stageCtls.delete(key);
     const w = inflight.get(key); inflight.delete(key); held -= len; inflightBytes -= len;
-    if (w) { done.add(key); postMessage({ want: w, buf, hit: why !== 'want', pf: prefetched, ah: ahead }, buf ? [buf] : []); }
-    else if (buf && !done.has(key)) { cache.set(key, buf); held += buf.byteLength; if (why === 'trail') prefetched += 1; else ahead += 1; }
+    if (isStage) { stageHeld = Math.max(0, stageHeld - len); stageInflightBytes = Math.max(0, stageInflightBytes - len); }
+    if (w) {
+      urgentActive = Math.max(0, urgentActive - 1);
+      done.add(key); markRecent(key);
+      if (isStage) stageHits += 1;
+      postMessage({ want: w, buf, hit: why !== 'want', stageHit: isStage, pf: prefetched, ah: ahead }, buf ? [buf] : []);
+      if (isStage) emitStageStat();
+    } else if (isStage) {
+      if (buf && gen === stageGen && !isRecent(key) && !cache.has(key) && stageHeld + buf.byteLength <= stageBudget) {
+        cache.set(key, buf); stageKeys.add(key); held += buf.byteLength; stageHeld += buf.byteLength; stagePrefetched += 1;
+      }
+      emitStageStat();
+    } else if (buf && !done.has(key)) { cache.set(key, buf); held += buf.byteLength; if (why === 'trail') prefetched += 1; else ahead += 1; }
   }).catch(() => {
     landed();
+    stageCtls.delete(key);
     const w = inflight.get(key); inflight.delete(key); held -= len; inflightBytes -= len;
-    if (w) postMessage({ want: w, buf: null, hit: false, pf: prefetched, ah: ahead });
+    if (isStage) { stageHeld = Math.max(0, stageHeld - len); stageInflightBytes = Math.max(0, stageInflightBytes - len); }
+    if (w) {
+      urgentActive = Math.max(0, urgentActive - 1);
+      postMessage({ want: w, buf: null, hit: false, pf: prefetched, ah: ahead });
+    }
   }).finally(pump);
 }
 function pump() {
   while (fetching < parallel && ji < jobs.length && held < budget) {
     const [key, url, len] = jobs[ji++];
     if (!cache.has(key) && !inflight.has(key) && !done.has(key)) start(key, url, len, 'trail', 0);
+  }
+  // Stage-prefetch yields completely whenever an urgent engine read is active
+  if (urgentActive > 0) return;
+  while (fetching < stageParallel && sji < stageJobs.length && stageHeld + stageJobs[sji][2] <= stageBudget) {
+    const job = stageJobs[sji++];
+    const [key, url, len] = job;
+    if (!cache.has(key) && !inflight.has(key) && !isRecent(key)) start(key, url, len, 'stage', 0, job);
   }
 }
 onmessage = (e) => {
@@ -610,17 +963,62 @@ onmessage = (e) => {
   }
   if (d.helpers) { addHelpers(d.helpers); return; }
   if (d.jobs) { jobs = d.jobs; budget = d.budget; parallel = d.parallel; pump(); return; }
+  if (d.stagePrefetch) {
+    stageSeen = true;
+    stageGen += 1;
+    const sp = d.stagePrefetch;
+    const nextJobs = Array.isArray(sp.jobs) ? sp.jobs : [];
+    const keep = new Set();
+    for (let i = 0; i < nextJobs.length; i++) keep.add(nextJobs[i][0]);
+    for (const k of Array.from(stageKeys)) {
+      if (keep.has(k)) continue;
+      const b = cache.get(k);
+      if (b) { cache.delete(k); held = Math.max(0, held - b.byteLength); stageHeld = Math.max(0, stageHeld - b.byteLength); stageEvicted += 1; }
+      stageKeys.delete(k);
+    }
+    for (const [k, entry] of Array.from(stageCtls.entries())) {
+      if (keep.has(k) || (inflight.get(k) | 0) > 0) continue;
+      stageCtls.delete(k);
+      stageAborted += 1;
+      try { entry.ctl.abort(); } catch (e2) { /* gone */ }
+    }
+    stageJobs = nextJobs;
+    sji = 0;
+    stageBudget = Math.max(0, sp.budget | 0);
+    // Cap speculative stage-prefetch concurrency to 1 background fetch at a time
+    // so urgent reads always have uncontested network bandwidth.
+    stageParallel = 1;
+    emitStageStat();
+    pump();
+    return;
+  }
+  if (d.clear) { stageKeys.clear(); stageHeld = stageInflightBytes; }
   if (d.clear) { cache.clear(); held = inflightBytes; budget = d.budget; jobs = []; ji = 0; retiring = true; retireIdle(); return; }
   if (!d.want) return;
   const buf = cache.get(d.key);
-  if (buf) { cache.delete(d.key); held -= buf.byteLength; done.add(d.key); postMessage({ want: d.want, buf, hit: true, pf: prefetched, ah: ahead }, [buf]); }
-  else if (inflight.has(d.key)) inflight.set(d.key, d.want);
-  else start(d.key, d.url, d.len, 'want', d.want);
+  if (buf) {
+    cache.delete(d.key); held = Math.max(0, held - buf.byteLength);
+    const wasStage = stageKeys.delete(d.key);
+    if (wasStage) { stageHeld = Math.max(0, stageHeld - buf.byteLength); stageHits += 1; }
+    done.add(d.key); markRecent(d.key);
+    postMessage({ want: d.want, buf, hit: true, stageHit: wasStage, pf: prefetched, ah: ahead }, [buf]);
+    if (wasStage) emitStageStat();
+  } else if (inflight.has(d.key)) {
+    stageCtls.delete(d.key);
+    urgentActive += 1;
+    inflight.set(d.key, d.want);
+    abortStageForUrgent();
+  } else {
+    urgentActive += 1;
+    abortStageForUrgent();
+    start(d.key, d.url, d.len, 'want', d.want);
+  }
   for (const [k, u, l] of d.ahead || []) if (fetching < parallel && held < budget && !cache.has(k) && !inflight.has(k) && !done.has(k)) start(k, u, l, 'ahead', 0);
   pump();
 };
 `;
-let reader = null, wantId = 0;
+let reader = null, readerBlobUrl = null, wantId = 0, packWarmBytes = 0;
+const revokeReaderUrl = () => { if (readerBlobUrl) { try { URL.revokeObjectURL(readerBlobUrl); } catch { /* gone */ } readerBlobUrl = null; } };
 // Round 59: the trail's prefetch starts at the first presented frame, not at
 // load. On a capped link (200 Mbit/s, the A/B) it competed with the boot's own
 // downloads and pushed the first frame from 6.5 s to 12-13 s; the windows it
@@ -661,11 +1059,16 @@ function startReader() {
   let list = null;
   try { list = JSON.parse(localStorage.getItem(TRAIL_KEY) || 'null'); } catch (e) { list = null; }
   if (!Array.isArray(list)) list = [];
-  const jobs = list.map(([src, off, len]) => [`${src}@${off}@${len}`, windowUrl(src, off, len), len]);
+  const jobs = list
+    .map(([src, off, len]) => [`${src}@${off}@${len}`, windowUrl(src, off, len), len])
+    .filter(([, u]) => u);
   let w;
   // the page's recipe decoder (recipe.js, defined by the portable page) goes along, as text
   const recipeSrc = typeof window.isaacRecipeDecode === 'function' ? '\n' + String(window.isaacRecipeDecode) + '\n' : '';
-  try { w = new Worker(URL.createObjectURL(new Blob([READER_WORKER + recipeSrc], { type: 'text/javascript' }))); } catch (e) { return; }
+  try {
+    readerBlobUrl = URL.createObjectURL(new Blob([READER_WORKER + recipeSrc], { type: 'text/javascript' }));
+    w = new Worker(readerBlobUrl);
+  } catch (e) { revokeReaderUrl(); return; }
   // round 77: a chunked build's payload is scrambled, and a window is a range the
   // Worker fetches, so the Worker is where it has to be put back
   if (hooks.chunkKey) w.postMessage({ xorKey: hooks.chunkKey });
@@ -677,24 +1080,28 @@ function startReader() {
   // round 96: helpers decode the packed windows beside the reader (its source
   // above); ?decoders=0 keeps every decode on the reader, as rounds 56-95 did
   const asked = params.get('decoders'), cores = Number(navigator.hardwareConcurrency) || 2;
-  const decoders = asked !== null && asked !== '' ? Math.max(0, Math.min(8, Math.floor(Number(asked)) || 0)) : Math.max(0, Math.min(4, cores - 2));
+  const dmReader = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
+  const maxDecoders = dmReader > 0 && dmReader <= 2 ? 0 : (dmReader > 0 && dmReader <= 4 ? 1 : 4);
+  const decoders = asked !== null && asked !== '' ? Math.max(0, Math.min(8, Math.floor(Number(asked)) || 0)) : Math.max(0, Math.min(maxDecoders, cores - 2));
   if (decoders) w.postMessage({ helpers: decoders });
   trailKept = list.length;
   reader = w;
   w.onmessage = (e) => {
     const d = e.data;
     if (d.download && hooks.onDownload) hooks.onDownload(d.download.url, d.download.from, d.download.to);
+    if (d.stageStat) { Object.assign(workerStageStat, d.stageStat); return; }
     if (!d.want) return;
     const p = pendingReads.get(d.want);
     if (!p) return;
     pendingReads.delete(d.want);
     prefetched = d.pf; aheadFetched = d.ah;
-    if (d.hit) prefetchHits += 1; else { prefetchMisses += 1; readerWaits += 1; readerWaitMs += performance.now() - p.t0; }
+    if (d.hit) prefetchHits += 1; else { prefetchMisses += 1; readerWaits += 1; readerWaitMs += performance.now() - p.t0; if (floorHints > 0) workerStageMisses += 1; }
     p.resolve(d.buf ? finishRead(p.src, p.off, p.dst, new Uint8Array(d.buf)) : failRead(p.src, p.off, p.len, 'the reader had no bytes'));
   };
   w.onerror = (e) => {
     // the Worker is gone: the read that waits, and every read after it, goes the synchronous way
     reader = null;
+    revokeReaderUrl();
     log(`  reader Worker failed (${(e && e.message) || e}); synchronous reads from here`);
     for (const [id, p] of pendingReads) {
       pendingReads.delete(id);
@@ -776,18 +1183,168 @@ function armRunTrail() {
 }
 let runPrefetched = 0;
 window.isaacRunTrail = () => ({ recording: runRecording, recorded: runRecorded, read: runTrail.length, armed: runArmed, prefetched: runPrefetched, stored: storedRunTrail().length });
+// ---- Release 32/34: opportunistic per-floor seed/stage preloader ---------------------
+// Fired synchronously by host_preload.c (Module.isaacFloorHint) whenever a new
+// run or floor finishes populating its RoomDescriptor list. Never suspends JSPI,
+// never blocks Level::Init, evicts prior-floor prefetched buffers first, and
+// strictly respects navigator.deviceMemory budgets (Chromebook memcap=660 safe).
+// Release 34: key all persisted Stream B trails by Stream B identity so returning
+// visitors cleanly drop stale r14b window offsets when r34b ships.
+const TRAIL_STREAM_KEY = 'isaac-trail-stream';
+function resolveStreamBId() {
+  if (cfg.isaacStreamBId) return String(cfg.isaacStreamBId);
+  const pdata = typeof window !== 'undefined' && window.__isaacPortableData;
+  const sb = pdata && Array.isArray(pdata.streams) ? pdata.streams.find((st) => st && !st.gz) : null;
+  if (sb) {
+    const v = Array.isArray(sb.v) && sb.v.length ? `${sb.v[0]}:${sb.v[sb.v.length - 1]}:${sb.v.length}` : '';
+    const b = sb.bytes ? String(sb.bytes) : '';
+    if (v || b) return `${b}:${v}`;
+    if (sb.base) return String(sb.base);
+  }
+  if (pdata && pdata.base) return String(pdata.base);
+  return '';
+}
+const streamBId = resolveStreamBId();
+if (streamBId && typeof localStorage !== 'undefined') {
+  try {
+    if (localStorage.getItem(TRAIL_STREAM_KEY) !== streamBId) {
+      localStorage.removeItem(TRAIL_KEY);
+      localStorage.removeItem(RUN_TRAIL_KEY);
+      localStorage.setItem(TRAIL_STREAM_KEY, streamBId);
+    }
+  } catch (e) { /* blocked storage */ }
+}
+const stageTrails = createStageTrails(undefined, { stream: streamBId });
+const preloadDisabled = params.get('preload') === '0' || params.get('ISAAC_PRELOAD') === '0';
+let floorHints = 0, lastFloorGen = 0, lastFloorKey = '', lastHint = null, floorHintTimer = null;
+let workerStageSent = 0, workerStageMisses = 0, modPrioritizedTotal = 0;
+const workerStageStat = { prefetched: 0, hits: 0, evicted: 0, aborted: 0, heldBytes: 0, cached: 0, queued: 0, budget: 0, gen: 0 };
+cfg.isaacFloorHint = (hint) => {
+  try {
+    if (preloadDisabled || !hint || typeof hint !== 'object') return;
+    const gen = hint.gen | 0;
+    const stageKey = hint.stageKey ? String(hint.stageKey) : `${hint.stage | 0}:${hint.stageType | 0}`;
+    if (gen > 0 && gen === lastFloorGen && stageKey === lastFloorKey) return;
+    floorHints += 1;
+    lastFloorGen = gen;
+    lastFloorKey = stageKey;
+    const snap = {
+      v: hint.v || 1, gen, seed: hint.seed >>> 0, stage: hint.stage | 0, stageType: hint.stageType | 0,
+      stageKey, isNewRun: !!hint.isNewRun, roomCount: hint.roomCount | 0,
+      windows: Array.isArray(hint.windows) ? hint.windows.slice() : [],
+      modHints: Array.isArray(hint.modHints) ? hint.modHints.slice() : [],
+      entities: Array.isArray(hint.entities) ? hint.entities.slice() : [],
+    };
+    lastHint = {
+      v: snap.v, gen, seed: snap.seed, stage: snap.stage, stageType: snap.stageType,
+      stageKey, isNewRun: snap.isNewRun, roomCount: snap.roomCount,
+      windows: snap.windows.length, modHints: snap.modHints.length,
+    };
+    // Keep synchronous work inside isaac_web_present() near zero: switch the
+    // active stageKey and snapshot the pre-floor window plan before this floor's
+    // own reads record, then defer localStorage flush, Worker prefetch, and O(1)
+    // mod matching/warming off the floor-transition frame via setTimeout(..., 200).
+    stageTrails.enter(stageKey, { deferFlush: true });
+    const pb = stagePrefetchBudget();
+    const winPlan = stageTrails.mergePlan(stageKey, snap.windows, pb.maxWindows, pb.firstVisitMax);
+    if (floorHintTimer !== null) { clearTimeout(floorHintTimer); floorHintTimer = null; }
+    floorHintTimer = setTimeout(() => {
+      floorHintTimer = null;
+      if (gen > 0 && gen !== lastFloorGen) return;
+      try {
+        stageTrails.flush();
+        const jobs = [];
+        let bytes = 0;
+        for (const [src, off, len] of winPlan) {
+          if (bytes + len > pb.budgetBytes) continue;
+          const url = windowUrl(src, off, len);
+          if (!url) continue;
+          jobs.push([`${src}@${off}@${len}`, url, len]);
+          bytes += len;
+        }
+        if (reader) {
+          workerStageSent += jobs.length;
+          reader.postMessage({ stagePrefetch: { jobs, budget: pb.budgetBytes, parallel: pb.parallel, gen } });
+        }
+        if (packedMods) {
+          const matched = matchFloorPacks(packedMods.modsList(), snap);
+          const bg = background();
+          if (matched.all.length && bg && typeof bg.prioritize === 'function') {
+            modPrioritizedTotal += bg.prioritize(matched.all);
+          }
+          packedMods.warmFloor(matched.lazy, { maxBytes: pb.modWarmBytes, maxPacks: pb.modWarmMaxPacks, delayMs: 150 }).catch(() => {});
+        }
+      } catch (e2) { /* preloader is opportunistic and never traps the game */ }
+    }, 200);
+  } catch (e) { /* preloader is opportunistic and never traps the game */ }
+};
+window.isaacPreloadStats = () => {
+  const pb = stagePrefetchBudget();
+  const bg = background();
+  const bgSt = bg && typeof bg.stats === 'function' ? bg.stats() : null;
+  const fs = packedMods && typeof packedMods.floorStats === 'function' ? packedMods.floorStats() : null;
+  let glDrip = null;
+  try { glDrip = (m && m._isaacGlDripStats) || cfg._isaacGlDripStats || null; } catch { glDrip = cfg._isaacGlDripStats || null; }
+  return {
+    floorHints,
+    lastHint,
+    streamBId,
+    stageTrails: stageTrails.stats(),
+    workerPrefetch: {
+      sent: workerStageSent,
+      prefetched: workerStageStat.prefetched,
+      hits: workerStageStat.hits,
+      misses: workerStageMisses,
+      evicted: workerStageStat.evicted,
+      aborted: workerStageStat.aborted,
+      cached: workerStageStat.cached,
+      heldBytes: workerStageStat.heldBytes,
+      budgetBytes: workerStageStat.budget || pb.budgetBytes,
+    },
+    mods: {
+      prioritized: bgSt && typeof bgSt.prioritized === 'number' ? bgSt.prioritized : modPrioritizedTotal,
+      warmed: fs ? fs.packs : 0,
+      warmEvicted: fs ? fs.evicted : 0,
+      warmBytes: fs ? fs.bytes : 0,
+      bailedUrgent: fs ? fs.bailedUrgent : 0,
+    },
+    glDrip,
+  };
+};
 startReader();
-window.addEventListener('pagehide', () => { writeTrail(); saveRunTrail(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
+window.addEventListener('pagehide', () => { flushSaves(); writeTrail(); saveRunTrail(); stageTrails.flush(); revokeReaderUrl(); if (reader) reader.terminate(); });   // a short visit still leaves its trail
+// Issue #47: JS-backed lazy ranged mod files keep unpacked mod assets outside
+// Wasm linear memory (0 bytes of Wasm malloc, 1 shared Uint8Array across both
+// GUEST_ROOTS), preventing dispatch-index OOM on 2 GB mobile with many mods.
+const modLazyFiles = new Map();
+cfg.isaacLazyRanged = (src) => modLazyFiles.has(src) || !!(packedMods && packedMods.owns(src));
 cfg.isaacLazyPread = (src, dst, off, len) => {
+  const lazyMod = modLazyFiles.get(src);
+  if (lazyMod) {
+    if (off >= lazyMod.length) return 0;
+    const end = Math.min(lazyMod.length, off + len);
+    const slice = lazyMod.subarray(off, end);
+    m.HEAPU8.set(slice, dst);
+    return slice.length;
+  }
   // round 107: a packed mod's file -- the header blob or a pack at hand answers
   // now, anything else suspends the read until its pack is here
   if (packedMods && packedMods.owns(src)) {
     const put = (b) => { m.HEAPU8.set(b, dst); return b.length; };
+    const isOfflineErr = (e) => (typeof navigator !== 'undefined' && navigator.onLine === false)
+      || !!(e && (e.offline || e.network || /offline|Failed to fetch|NetworkError|Load failed|could not be fetched/i.test(String(e.message || e))));
+    const onErr = (e) => {
+      if (isOfflineErr(e)) {
+        log(`[mods] offline: skipped uncached mod file ${src}`);
+        return 0;
+      }
+      return failRead(src, off, len, e && e.message ? e.message : String(e));
+    };
     try {
       const got = packedMods.pread(src, off, len);
-      if (got && typeof got.then === 'function') return got.then(put, (e) => failRead(src, off, len, e.message));
+      if (got && typeof got.then === 'function') return got.then(put).catch(onErr);
       return put(got);
-    } catch (e) { return failRead(src, off, len, e.message); }
+    } catch (e) { return onErr(e); }
   }
   try {
     if (!trailWritten && trail.length < TRAIL_MAX) trail.push([src, off, len]);
@@ -796,6 +1353,7 @@ cfg.isaacLazyPread = (src, dst, off, len) => {
       const k = `${src}@${off}@${len}`;
       if (!runTrailSeen.has(k)) { runTrailSeen.add(k); runTrail.push([src, off, len]); }
     }
+    if (floorHints > 0) stageTrails.record(src, off, len);
     if (!trailWritten && (window.isaacFrame | 0) >= 300) writeTrail();
     if (preadTrail.length < 60) preadTrail.push(`${src.replace(/^.*\//, '')}@${(off / 1048576).toFixed(0)}`);
     if (preadStacks.length < 3 && preads > 6) preadStacks.push((new Error().stack || '').split('\n').slice(1, 16).map((l) => l.trim().replace(/^at /, '').replace(/ \(.*$/, '')).join(' < '));
@@ -848,28 +1406,31 @@ let wantedFrame = 0;                                      // the host's frame nu
 const interactive = params.get('ISAAC_YIELD') === '1';
 cfg.isaacWantsFrame = (n) => {
   window.isaacFrame = n;
+  if (hooks.onPresent) hooks.onPresent(n);
   if (n >= 300 && !trailWritten) writeTrail();            // round 55: the boot's windows, kept for the next visit
   if (!trailArmed) { trailArmed = true; if (trailJobs) armTrail(trailJobs); }   // round 59: the prefetch starts here
+  if (n === 60 && packedMods && packWarmBytes > 0) packedMods.warm({ maxBytes: packWarmBytes }).catch(() => {});
   // round 60: the boot is over by frame 600 (the title up, its resources read): the
   // Worker drops the windows it fetched ahead and never handed over (up to the
   // 128 MB budget -- ~80 MB of the renderer's working set) and keeps 8 MB of
   // read-ahead for play; the trail's leftovers go with them
-  if (n === READER_CLEAR_FRAME && packedMods) packedMods.release();   // round 107: the eager lane has done its work
+  if (n === READER_CLEAR_FRAME) revokeReaderUrl();
+  if (n === READER_CLEAR_FRAME && packedMods) packedMods.unpin();   // round 107 / R30: unpin eager packs without wiping hot decoded files
   // round 108: the boot's own reads are done: the rest of the packed mods comes in two at a time
   if (n === READER_CLEAR_FRAME && packedMods && packDownloader) packDownloader.pace(0);
   if (n === READER_CLEAR_FRAME && reader && !runArmed) { reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET }); trailJobs = null; }
-  // the same moment for the portable page's cached whole-read chunks (stream A: the
-  // engine, the image, the eagerly seeded archives), spent once the boot is over
-  if (n === READER_CLEAR_FRAME && window.isaacPortable && typeof window.isaacPortable.release === 'function') {
-    try { const r = window.isaacPortable.release(); log(`  released the boot's chunks: ${(r.freed / 1048576).toFixed(0)} MB, ${r.kept} small files kept`); } catch (e) { /* they stay cached */ }
-  }
+  // Fallback release if Stream A was not already released before host boot
+  if (n === READER_CLEAR_FRAME) releasePortableBoot();
   // the run's trail: fetched from here, recorded from here until the first run is
   // RUN_TRAIL_UNTIL game frames in (Game+0x264f8, the same counter readReadyState uses)
   if (n >= RUN_TRAIL_ARM_FRAME && !runArmed) { trailJobs = null; armRunTrail(); runRecording = !runRecorded; }
   if (runRecording && n % 30 === 0) {
     try {
       const G = window.isaacGuest, game = G && G.u32(0x00c71678);
-      if (game && G.u32(game + 0x264f8) > RUN_TRAIL_UNTIL) { runRecording = false; runRecorded = true; saveRunTrail(); }
+      if (game && G.u32(game + 0x264f8) > RUN_TRAIL_UNTIL) {
+        runRecording = false; runRecorded = true; saveRunTrail();
+        if (reader) reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET });
+      }
     } catch (e) { /* the guest is not up: keep recording */ }
   }
   const want = interactive ? (keepEvery ? n % keepEvery === 0 : false)
@@ -913,6 +1474,10 @@ const KEYS = {
   z: [0x5A, 0x2C, 0], '0': [0x30, 0x0B, 0], '1': [0x31, 0x02, 0], '2': [0x32, 0x03, 0], '3': [0x33, 0x04, 0],
   '4': [0x34, 0x05, 0], '5': [0x35, 0x06, 0], '6': [0x36, 0x07, 0], '7': [0x37, 0x08, 0], '8': [0x38, 0x09, 0],
   '9': [0x39, 0x0A, 0], f1: [0x70, 0x3B, 0], f2: [0x71, 0x3C, 0], f3: [0x72, 0x3D, 0], f4: [0x73, 0x3E, 0],
+  f5: [0x74, 0x3F, 0], f6: [0x75, 0x40, 0], f7: [0x76, 0x41, 0], f8: [0x77, 0x42, 0],
+  f9: [0x78, 0x43, 0], f10: [0x79, 0x44, 0], f11: [0x7A, 0x57, 0], f12: [0x7B, 0x58, 0],
+  insert: [0x2D, 0x52, 1], delete: [0x2E, 0x53, 1], home: [0x24, 0x47, 1],
+  end: [0x23, 0x4F, 1], pageup: [0x21, 0x49, 1], pagedown: [0x22, 0x51, 1],
   grave: [0xC0, 0x29, 0],      // the debug console key (GLFW_KEY_GRAVE_ACCENT; the same row as explore.mjs)
   // Round 47: the punctuation row, the same names and codes as explore.mjs -- a
   // typed console command has dots (`goto s.boss.1010` lost its dots: the live
@@ -965,13 +1530,15 @@ const CODE_TO_KEY = { Enter: 'enter', Escape: 'escape', Space: 'space', Tab: 'ta
   ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', ShiftLeft: 'shift', ShiftRight: 'shift',
   ControlLeft: 'ctrl', ControlRight: 'ctrl', AltLeft: 'alt', AltRight: 'alt', Backquote: 'grave',
   Minus: 'minus', Equal: 'equals', BracketLeft: 'lbracket', BracketRight: 'rbracket', Backslash: 'backslash',
-  Semicolon: 'semicolon', Quote: 'quote', Comma: 'comma', Period: 'period', Slash: 'slash' };
+  Semicolon: 'semicolon', Quote: 'quote', Comma: 'comma', Period: 'period', Slash: 'slash',
+  Insert: 'insert', Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
+  F5: 'f5', F6: 'f6', F7: 'f7', F8: 'f8', F9: 'f9', F10: 'f10', F11: 'f11', F12: 'f12' };
 function keyName(ev) {
   const c = ev.code || '';
   if (CODE_TO_KEY[c]) return CODE_TO_KEY[c];
   if (/^Key[A-Z]$/.test(c)) return c[3].toLowerCase();
   if (/^Digit[0-9]$/.test(c)) return c[5];
-  if (/^F([1-4])$/.test(c)) return c.toLowerCase();
+  if (/^F([1-9]|1[0-2])$/.test(c)) return c.toLowerCase();
   return null;
 }
 const KEY_TO_CODE = {};
@@ -989,21 +1556,23 @@ window.isaacInjectKey = (name, down, source = 'injected') => {
   if (!KEYS[name]) return;
   // Release native ownership before capture: a menu can open after key-down.
   if (!down) nativeKey(name, false, source);
-  if (source === 'touch' && typeof window.isaacKeyCapture === 'function'
+  if ((source === 'touch' || source === 'touch-kbd') && typeof window.isaacKeyCapture === 'function'
     && window.isaacKeyCapture(injectedEvent(name), !!down)) return;
   // The original two-argument API deliberately bypasses capture: EDIT FILE's
   // Delete confirmation is addressed to the native menu, not the JS paper.
   if (down) nativeKey(name, true, source);
 };
 const canvasEl = document.getElementById('canvas');
+const savesEl = document.getElementById('saves');
 function onKey(ev, down) {
   const k = keyName(ev), source = `keyboard:${ev.code}`;
   if (!down && k) {
     nativeKey(k, false, source);
     physicalKeys.delete(source);
   }
-  const target = ev.target, saves = document.getElementById('saves');
-  if (ev.defaultPrevented || (saves && saves.open) || (target && (target.isContentEditable
+  if (window.isaacGuestPaused) return;
+  const target = ev.target;
+  if (ev.defaultPrevented || (savesEl && savesEl.open) || (target && target !== canvasEl && (target.isContentEditable
     || (target.closest && target.closest('input, textarea, select, [data-touch-ui]'))))) return;
   // Page menus may repeat navigation keys, but native input remains edge-based.
   if (typeof window.isaacKeyCapture === 'function' && window.isaacKeyCapture(ev, down)) { ev.preventDefault(); return; }
@@ -1026,6 +1595,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) relea
 // activation. The first key press (or click) is that activation; resume
 // right there so the title music is not waiting for the next play call.
 const resumeAudio = () => {
+  if (window.isaacGuestPaused) return;
   try { const A = m.isaacAudio; if (A && A.ctx && A.ctx.state === 'suspended') A.ctx.resume(); } catch (e) { /* audio never traps the page */ }
 };
 // Round 36: a level meter on the master output. The proof that music plays
@@ -1042,7 +1612,7 @@ let audioTap = null;
 cfg.isaacAudioReady = (A) => {
   try {
     A.master.disconnect();
-    if (audioTap) { clearInterval(audioTap.timer); audioTap = null; }
+    if (audioTap) { audioTap.stop(); audioTap = null; }
     const an = A.ctx.createAnalyser();
     an.fftSize = 8192;                                   // 171 ms per read at 48 kHz
     const output = A.outputGain = A.ctx.createGain();
@@ -1052,23 +1622,38 @@ cfg.isaacAudioReady = (A) => {
     A.master.connect(an);
     an.connect(output);
     output.connect(A.ctx.destination);
-    const buf = new Float32Array(an.fftSize);
+    // Lazy sampling: keep the analyser wired so the first isaacAudioLevel() call
+    // reads live PCM immediately, and only run the 100 ms rolling timer while a
+    // caller is actively polling (auto-stops after 5 s of inactivity).
+    let buf = null, timer = null, lastAsk = 0;
     const blocks = [];
+    const stop = () => { if (timer !== null) { clearInterval(timer); timer = null; } };
     const sample = () => {
+      if (!buf) buf = new Float32Array(an.fftSize);
       an.getFloatTimeDomainData(buf);
       let ss = 0, pk = 0;
       for (let i = 0; i < buf.length; i++) { const v = buf[i]; ss += v * v; const a = v < 0 ? -v : v; if (a > pk) pk = a; }
-      const b = { t: performance.now(), ms: ss / buf.length, peak: pk };
+      const t = performance.now();
+      const b = { t, ms: ss / buf.length, peak: pk };
       blocks.push(b);
-      while (blocks.length && blocks[0].t < b.t - 1000) blocks.shift();
+      while (blocks.length && blocks[0].t < t - 1000) blocks.shift();
       return b;
     };
-    audioTap = { A, sample, blocks, timer: setInterval(sample, 100) };
+    const tick = () => {
+      if (performance.now() - lastAsk > 5000) { stop(); blocks.length = 0; return; }
+      sample();
+    };
+    const arm = () => {
+      lastAsk = performance.now();
+      if (timer === null) timer = setInterval(tick, 100);
+    };
+    audioTap = { A, sample, blocks, arm, stop };
     log(`  audio tap: analyser on the master output (${A.ctx.sampleRate} Hz, ${A.ctx.state})`);
   } catch (e) { log(`  audio tap failed: ${e.message}`); }
 };
 window.isaacAudioLevel = () => {
   if (!audioTap) return null;
+  audioTap.arm();
   const b = audioTap.sample();
   const bl = audioTap.blocks;
   let ms = 0, peak = 0;
@@ -1084,16 +1669,59 @@ window.addEventListener('keydown', (ev) => { resumeAudio(); onKey(ev, true); });
 window.addEventListener('pointerdown', resumeAudio);
 // Capture key-up before a focused page dialog can stop propagation.
 window.addEventListener('keyup', (ev) => onKey(ev, false), true);
-canvasEl.addEventListener('mousemove', (ev) => {
-  const r = canvasEl.getBoundingClientRect();
-  const x = Math.round((ev.clientX - r.left) * canvasEl.width / r.width);
-  const y = Math.round((ev.clientY - r.top) * canvasEl.height / r.height);
+let canvasRect = null;
+const dropCanvasRect = () => { canvasRect = null; };
+if (typeof ResizeObserver === 'function' && canvasEl) {
+  try { new ResizeObserver(dropCanvasRect).observe(canvasEl); } catch (e) { /* no observer */ }
+}
+window.addEventListener('resize', dropCanvasRect, { passive: true });
+window.addEventListener('scroll', dropCanvasRect, { passive: true });
+document.addEventListener('fullscreenchange', dropCanvasRect);
+function pushMouseMove(x, y) {
   // coalesce: the newest position replaces a still-queued move
   if (live.length && live[live.length - 1][0] === 2) live[live.length - 1] = [2, x, y, 0];
   else live.push([2, x, y, 0]);
+}
+function canvasMousePoint(ev) {
+  if (!canvasEl || typeof ev.clientX !== 'number' || typeof ev.clientY !== 'number') return null;
+  let r = canvasRect;
+  if (!r) {
+    r = canvasEl.getBoundingClientRect();
+    if (!r || !r.width || !r.height) return null;
+    canvasRect = r;
+  }
+  return [
+    Math.round((ev.clientX - r.left) * canvasEl.width / r.width),
+    Math.round((ev.clientY - r.top) * canvasEl.height / r.height),
+  ];
+}
+window.isaacInjectMouse = (gx, gy, btn, down) => {
+  if (!Number.isFinite(gx) || !Number.isFinite(gy)) return;
+  const w = (canvasEl && canvasEl.width) || 960;
+  const h = (canvasEl && canvasEl.height) || 540;
+  const cx = Math.max(0, Math.min(w, Math.round(gx * w / 480)));
+  const cy = Math.max(0, Math.min(h, Math.round(gy * h / 270)));
+  pushMouseMove(cx, cy);
+  if (btn !== undefined && btn !== null && btn >= 0) {
+    live.push([3, btn === 2 || btn === 1 ? 1 : 0, down ? 1 : 0, 0]);
+  }
+};
+canvasEl.addEventListener('mousemove', (ev) => {
+  const pt = canvasMousePoint(ev);
+  if (pt) pushMouseMove(pt[0], pt[1]);
+}, { passive: true });
+canvasEl.addEventListener('mousedown', (ev) => {
+  const pt = canvasMousePoint(ev);
+  if (pt) pushMouseMove(pt[0], pt[1]);
+  live.push([3, ev.button === 2 ? 1 : 0, 1, 0]);
+  ev.preventDefault();
 });
-canvasEl.addEventListener('mousedown', (ev) => { live.push([3, ev.button === 2 ? 1 : 0, 1, 0]); ev.preventDefault(); });
-canvasEl.addEventListener('mouseup', (ev) => { live.push([3, ev.button === 2 ? 1 : 0, 0, 0]); ev.preventDefault(); });
+canvasEl.addEventListener('mouseup', (ev) => {
+  const pt = canvasMousePoint(ev);
+  if (pt) pushMouseMove(pt[0], pt[1]);
+  live.push([3, ev.button === 2 ? 1 : 0, 0, 0]);
+  ev.preventDefault();
+});
 canvasEl.addEventListener('contextmenu', (ev) => ev.preventDefault());
 canvasEl.tabIndex = 0;
 canvasEl.focus();
@@ -1110,8 +1738,16 @@ cfg.isaacInputPoll = (frame, out) => {
   return 1;
 };
 
+let portableReleased = false;
+function releasePortableBoot() {
+  if (portableReleased || !window.isaacPortable || typeof window.isaacPortable.release !== 'function') return;
+  portableReleased = true;
+  try { const r = window.isaacPortable.release(); log(`  released the boot's chunks: ${(r.freed / 1048576).toFixed(0)} MB, ${r.kept} small files kept`); } catch (e) { /* they stay cached */ }
+}
+
 let m;
 try {
+  if (typeof hooks.prepareWasm === 'function') await hooks.prepareWasm(cfg);
   m = await Module(cfg);
 } catch (e) {
   log(`module instantiation failed: ${e.message}`);
@@ -1282,21 +1918,96 @@ try {
     log(`  registered ${files} files lazily (${(bytes / 1048576).toFixed(1)} MB)`);
     return files;
   });
-  // --- round 31: the saves of earlier loads come back from IndexedDB (after
-  // the instance tree, so a saved file wins over a seeded one)
+  // --- round 31 + Issue #38: the saves of earlier loads come back from IndexedDB (after
+  // the instance tree, so a saved file wins over a seeded one). Fail closed on any read or
+  // seed error so a broken boot can NEVER overwrite existing saves with a blank file, and
+  // auto-recover corrupt/missing persistentgamedata*.dat from rolling IDB/localStorage backups.
   await stageOk('restore saves', async () => {
     if (!persistOn) { log('  persist=0: the save store is off'); return 0; }
-    try { saveDb = await openSaveDb(); } catch (e) { log(`  save store unavailable: ${e.message}`); return 0; }
-    if (!saveDb) { log('  no IndexedDB here: saves live for this load only'); return 0; }
-    const saved = await readSaves();
+    let saved;
+    try {
+      saveDb = await openSaveDb();
+      if (!saveDb) { log('  no IndexedDB here: saves live for this load only'); return 0; }
+      saved = await readSaves();
+    } catch (e) {
+      log(`  [saves] restore FAILED (${e.message}); disabling save writes this session to protect existing progress`);
+      try { if (saveDb) saveDb.close(); } catch (e2) { /* gone */ }
+      saveDb = null;
+      return 0;
+    }
+    const primaries = new Map();
+    const backups = new Map();
+    for (const item of saved) {
+      if (item.key.startsWith(SAVE_BAK_PREFIX)) backups.set(item.key.slice(SAVE_BAK_PREFIX.length), item);
+      else primaries.set(item.key, item);
+    }
+    const heal = [];
+    const validSlots = new Set();
+    // 1. Recover corrupt or missing primaries from rolling IDB backups
+    for (const [k, item] of primaries) {
+      const slot = persistentSaveSlot(k, item.src);
+      if (!slot) continue;
+      if (isValidPersistentSave(item.bytes)) {
+        validSlots.add(slot);
+        mirrorSaveToLocalStorage(slot, k, item.src, item.bytes);
+      } else {
+        const bak = backups.get(k);
+        if (bak && isValidPersistentSave(bak.bytes)) {
+          log(`  [saves] recovered corrupt ${k} (${item.bytes ? item.bytes.byteLength : 0} B) from rolling backup (${bak.bytes.byteLength} B)`);
+          const fixed = { key: k, src: bak.src || item.src || '', bytes: bak.bytes.slice() };
+          primaries.set(k, fixed);
+          validSlots.add(slot);
+          heal.push(fixed);
+          mirrorSaveToLocalStorage(slot, fixed.key, fixed.src, fixed.bytes);
+        } else {
+          log(`  [saves] skipping corrupt ${k} (${item.bytes ? item.bytes.byteLength : 0} B) with no valid rolling backup`);
+          primaries.delete(k);
+        }
+      }
+    }
+    for (const [origKey, bak] of backups) {
+      if (primaries.has(origKey)) continue;
+      const slot = persistentSaveSlot(origKey, bak.src);
+      if (!slot || !isValidPersistentSave(bak.bytes)) continue;
+      log(`  [saves] recovered missing ${origKey} from rolling backup (${bak.bytes.byteLength} B)`);
+      const fixed = { key: origKey, src: bak.src || '', bytes: bak.bytes.slice() };
+      primaries.set(origKey, fixed);
+      validSlots.add(slot);
+      heal.push(fixed);
+      mirrorSaveToLocalStorage(slot, fixed.key, fixed.src, fixed.bytes);
+    }
+    // 2. Recover missing slots from localStorage mirror (protects against origin IDB wipe)
+    for (const mir of readSaveMirrors()) {
+      if (validSlots.has(mir.slot)) continue;
+      log(`  [saves] recovered slot ${mir.slot} (${mir.key}, ${mir.bytes.byteLength} B) from localStorage backup`);
+      const fixed = { key: mir.key, src: mir.src || '', bytes: mir.bytes };
+      primaries.set(mir.key, fixed);
+      validSlots.add(mir.slot);
+      heal.push(fixed);
+    }
+    if (heal.length && saveDb) {
+      try {
+        const tx = saveDb.transaction(SAVE_STORE, 'readwrite'), st = tx.objectStore(SAVE_STORE);
+        for (const h of heal) st.put({ src: h.src, bytes: h.bytes.slice() }, h.key);
+      } catch (e) { log(`  [saves] heal write failed: ${e.message}`); }
+    }
     let n = 0;
-    for (const { key, src, bytes } of saved) {
+    let criticalFail = false;
+    for (const { key, src, bytes } of primaries.values()) {
       const rel = src || key;
-      const size = bytes.length;
-      let ok;
-      try { ok = seedFile(rel, bytes); } finally { dropBody(bytes); }
+      const size = bytes ? bytes.length : 0;
+      let ok = false;
+      try { ok = !!(bytes && seedFile(rel, bytes)); } finally { if (bytes) dropBody(bytes); }
       if (ok) n += 1;
+      else if (persistentSaveSlot(key, src)) criticalFail = true;
       log(`  restored ${rel} (${size} bytes) -> ${ok ? 'ok' : 'FAIL'}`);
+    }
+    if (criticalFail) {
+      log('  [saves] critical persistent save failed to seed; disabling save writes this session to protect existing progress');
+      try { if (saveDb) saveDb.close(); } catch (e2) { /* gone */ }
+      saveDb = null;
+    } else if (validSlots.size > 0) {
+      requestPersistentStorage();
     }
     log(`  ${n} saved file(s) restored from the store`);
     return n;
@@ -1307,6 +2018,9 @@ try {
   // where its bytes land.
   await stageOk('seed mods', async () => {
     if (!modsOn) { log('  mods=0: no mods, and no import row'); return 0; }
+    // Issue #42: arm the unfinished-boot mod mark only once Wasm & core assets have
+    // loaded and mods are actually about to seed (never before network/Wasm boot).
+    if (typeof hooks.onModsSeeding === 'function') { try { await hooks.onModsSeeding(); } catch { /* ignore */ } }
     // round 116: the page's check of the installed mods against the catalogue (play.mjs,
     // mods.mjs createModUpdater) is waited for here, up to a cap; whatever it writes
     // after this waits until the mods are read (afterSeed below), for the next start
@@ -1336,23 +2050,53 @@ try {
         luaFiles += 1;
       } catch (e) { log(`  ${at}: ${e.message}`); }
     };
+    const seedLazyMod = (path, bytes) => {
+      const pp = cstr(path);
+      try {
+        if (!m._isaac_fs_seed_lazy(pp, bytes.length)) return false;
+        modLazyFiles.set(path, bytes);
+        return true;
+      } finally {
+        m._free(pp);
+      }
+    };
+    let lazyModFiles = 0;
     const seed = (path, bytes) => {
-      const ok = seedFile(path, bytes);
+      // Keep rgon.lua (read via isaac_fs_peek) and tiny metadata files in Wasm FS
+      // when malloc has room; serve all larger/non-rgon mod assets lazily from JS
+      // heap so 17+ mods never exhaust Wasm linear memory on 2 GB devices (#47).
+      const isRgonPeek = /\/repentogon\/[^/]+\.lua$/i.test(path);
+      let ok = false;
+      if (isRgonPeek || bytes.length < 4096) {
+        try { ok = !!seedFile(path, bytes); } catch { ok = false; }
+      }
+      if (!ok) {
+        ok = seedLazyMod(path, bytes);
+        if (ok) lazyModFiles += 1;
+      }
       if (ok) memfs(path, bytes);
-      return !!ok;
+      return ok;
     };
     // A page with a catalogue has the MOD BROWSER paper on the MODS screen (play.mjs),
     // and the browser adds a .zip too, so the IMPORT MOD row would be a second way
     // in to the same place: it is seeded only where there is no browser.
     const modBrowser = !!(params.get('catalogue') || window.isaacModCatalogue);
     // round 122: the mods' Lua is read for what it says about REPENTOGON as it is seeded
-    // (mods.mjs createModScan); ?modscan=0 leaves the layer with its own short list
-    const r = await seedMods(modDb, seed, log, { sentinel: !modBrowser, scan: params.get('modscan') === '0' ? null : createModScan() });
-    log(`  ${r.mods} mod(s), ${r.files} file(s), ${(r.bytes / 1048576).toFixed(2)} MB`
-      + (r.off ? `, ${r.off} off` : '') + (r.state ? `, ${r.state} state file(s)` : '')
-      + (r.skipped ? `, ${r.skipped} skipped` : '')
-      + (luaFiles ? `, ${luaFiles} lua into MEMFS` : ''));
-    return r.files;
+    // (mods.mjs createModScan); ?modscan=0 leaves the layer with its own short list.
+    // Issue #39: never let an unexpected IndexedDB error emit `TRAP in seed mods:` or
+    // pop up the fatal error overlay; degrade gracefully and keep booting cleanly.
+    try {
+      const r = await seedMods(modDb, seed, log, { sentinel: !modBrowser, scan: params.get('modscan') === '0' ? null : createModScan() });
+      log(`  ${r.mods} mod(s), ${r.files} file(s), ${(r.bytes / 1048576).toFixed(2)} MB`
+        + (r.off ? `, ${r.off} off` : '') + (r.state ? `, ${r.state} state file(s)` : '')
+        + (r.skipped ? `, ${r.skipped} skipped` : '')
+        + (r.corrupt && r.corrupt.length ? `, ${r.corrupt.length} unreadable` : '')
+        + (luaFiles ? `, ${luaFiles} lua into MEMFS` : ''));
+      return r.files;
+    } catch (e) {
+      log(`[mods] mod seeding skipped (${e && e.message || e}); continuing boot cleanly`);
+      return 0;
+    }
   });
   // --- round 107: packed mods (a catalogue's large ones). Their files are registered
   // by name and size and read in place: the engine asks isaacLazyRanged whether a
@@ -1368,8 +2112,12 @@ try {
     packDownloader = hooks.packDownloader !== undefined ? hooks.packDownloader
       : params.get('packbg') === '0' ? null : createPackDownloader({ store: packStore, log });
     let waitTimer = null;
+    const pb = packedBudget();
+    packWarmBytes = pb.warmBytes;
     packedMods = createPackedMods({
       store: packStore,
+      holdBytes: pb.holdBytes,
+      fileBytes: pb.fileBytes,
       // a read the game is waiting on for more than a moment is shown (play.mjs)
       onWait: (pending) => {
         if (!hooks.onModPackWait) return;
@@ -1377,7 +2125,7 @@ try {
         if (!pending) { if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; } hooks.onModPackWait(false); }
       },
     });
-    cfg.isaacLazyRanged = (src) => packedMods.owns(src);
+    // cfg.isaacLazyRanged already checks both modLazyFiles and packedMods.owns(src).
     let n = 0;
     for (const mod of list) {
       const t0 = performance.now();
@@ -1435,6 +2183,10 @@ try {
     return n;
   });
 
+  // Release remaining Stream A chunks (e.g. a3) right after eager boot files are
+  // seeded, before _isaac_run_boot allocates engine heap & textures (Issues #33/#34).
+  releasePortableBoot();
+
   // --- boot + main
   done.bootRc = await stageOk('host boot (IAT + TEB + TLS + _initterm)', () => m._isaac_run_boot(1));
   log(`  isaac_boot_init -> ${done.bootRc}`);
@@ -1456,9 +2208,10 @@ try {
   log(`RESULT: aborted: ${e.message}`);
   done.error = e.message;
 }
-done.presented = presented;
+done.presented = Math.max(presented, window.isaacFrame | 0);
 done.lazyReads = lazyReads;
 done.lazyBytes = lazyBytes;
-log(`  frames presented: ${presented}; lazy reads: ${lazyReads} files, ${(lazyBytes / 1048576).toFixed(1)} MB; scripted inputs delivered: ${inputsDelivered}, pending: ${timeline.length}`);
+log(`  frames presented: ${done.presented}; lazy reads: ${lazyReads} files, ${(lazyBytes / 1048576).toFixed(1)} MB; scripted inputs delivered: ${inputsDelivered}, pending: ${timeline.length}`);
 logEl.textContent = window.isaacLog.slice(-12).join('\n');
 window.isaacDone = done;
+if (hooks.onDone) hooks.onDone(done);

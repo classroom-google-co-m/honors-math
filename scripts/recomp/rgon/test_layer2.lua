@@ -187,6 +187,113 @@ do
   local off = p:GetNullOffset("no such null layer")
   T("GetNullOffset answers a Vector", off ~= nil and type(off.X) == "number")
 
+  -- Release 33: ColorParams, Entity:Get/SetColorParams, Entity:CopyStatusEffects,
+  -- WaterClipFlags, EntityNPC shield/regen, Room water, Game:IsErased,
+  -- EntityFamiliar:GetMultiplier, EntityPickup.GetRandomPickupVelocity,
+  -- Sprite overlay helpers, EntityPlayer:GetHeldEntity
+  do
+    local c1 = Color(0.25, 0.5, 0.75, 1, 0.1, 0.2, 0.3)
+    c1:SetColorize(1, 2, 3, 0.5)
+    local cp = ColorParams(c1, 255, 60, false, true)
+    T("ColorParams ctor & getters",
+      cp:GetPriority() == 255 and cp:GetDuration() == 60 and cp:GetLifespan() == 60
+      and cp:GetFadeout() == false and cp:GetShared() == true
+      and near(cp:GetColor().R, 0.25) and near(cp:GetColor():GetColorize().B, 3))
+    cp:SetPriority(42) cp:SetDuration(90) cp:SetLifespan(45) cp:SetFadeout(true) cp:SetShared(false)
+    local c2 = Color(0.9, 0.1, 0.2, 1)
+    cp:SetColor(c2)
+    T("ColorParams setters",
+      cp:GetPriority() == 42 and cp:GetDuration() == 90 and cp:GetLifespan() == 45
+      and cp:GetFadeout() == true and cp:GetShared() == false and near(cp:GetColor().R, 0.9))
+
+    local a = Isaac.Spawn(EntityType.ENTITY_FLY, 0, 0, centre() + Vector(80, 0), Vector(0, 0), nil)
+    local b = Isaac.Spawn(EntityType.ENTITY_FLY, 0, 0, centre() + Vector(100, 0), Vector(0, 0), nil)
+    a:SetColor(c1, 50, 255, false, true)
+    local aps = a:GetColorParams()
+    T("Entity:GetColorParams reads native SetColor entry",
+      #aps >= 1 and aps[1]:GetPriority() == 255 and aps[1]:GetDuration() == 50
+      and aps[1]:GetLifespan() == 50 and aps[1]:GetFadeout() == false and aps[1]:GetShared() == true
+      and near(aps[1]:GetColor().G, 0.5), #aps)
+    b:SetColorParams({ ColorParams(c1, 255, 30, false, true), ColorParams(c2, 10, 15, true, false) })
+    local bps = b:GetColorParams()
+    T("Entity:SetColorParams round-trips multiple entries (incl. vector reallocation)",
+      #bps == 2 and bps[1]:GetPriority() == 255 and bps[2]:GetPriority() == 10 and bps[2]:GetFadeout() == true, #bps)
+    b:SetColorParams({})
+    T("Entity:SetColorParams({}) clears the list", #b:GetColorParams() == 0)
+
+    -- CopyStatusEffects: slow track (preserve target's existing statuses) + overwrite mode
+    a:AddPoison(ref, 66, 2.25)
+    b:AddFear(ref, 40)
+    b:AddEntityFlags(EntityFlag.FLAG_APPEAR)
+    a:CopyStatusEffects(b)
+    T("Entity:CopyStatusEffects slow track copies status countdowns, flags, shared ColorParams, and preserves target flags",
+      b:GetPoisonCountdown() == 66 and near(b:GetPoisonDamage(), 2.25)
+      and b:GetFearCountdown() == 40 and b:HasEntityFlags(EntityFlag.FLAG_POISON)
+      and b:HasEntityFlags(EntityFlag.FLAG_APPEAR) and #b:GetColorParams() >= 1,
+      b:GetPoisonCountdown() .. "/" .. b:GetFearCountdown() .. "/" .. #b:GetColorParams())
+    a:CopyStatusEffects(b, true)
+    T("Entity:CopyStatusEffects overwrite clears target-only statuses while preserving non-status flags",
+      b:GetPoisonCountdown() == 66 and b:GetFearCountdown() == 0 and b:HasEntityFlags(EntityFlag.FLAG_APPEAR),
+      b:GetFearCountdown())
+    local npc = a:ToNPC()
+    if npc then
+      local s0 = npc:GetShieldStrength()
+      npc:SetShieldStrength(7.5)
+      T("EntityNPC:GetShieldStrength / SetShieldStrength & GetDarkRedChampionRegenTimer",
+        type(s0) == "number" and near(npc:GetShieldStrength(), 7.5)
+        and math.type(npc:GetDarkRedChampionRegenTimer()) == "integer")
+      npc:SetShieldStrength(s0)
+    end
+    local w0 = a:GetWaterClipFlags()
+    a:SetWaterClipFlags(0x15)
+    T("Entity WaterClipFlags get/set/reset", math.type(w0) == "integer" and a:GetWaterClipFlags() == 0x15
+      and (a:ResetWaterClipFlags() or a:GetWaterClipFlags() == w0))
+    local g0 = room:GetGridEntity(0)
+    if g0 then
+      local gw0 = g0:GetWaterClipFlags()
+      g0:SetWaterClipFlags(0x2a)
+      T("GridEntity WaterClipFlags get/set/reset", math.type(gw0) == "integer" and g0:GetWaterClipFlags() == 0x2a
+        and (g0:ResetWaterClipFlags() or g0:GetWaterClipFlags() == gw0))
+    end
+    a:Remove() b:Remove()
+
+    local wa0 = room:GetWaterAmount()
+    room:SetWaterAmount(0.5)
+    T("Room:GetWaterAmount / SetWaterAmount", type(wa0) == "number" and near(room:GetWaterAmount(), 0.5))
+    room:SetWaterAmount(wa0)
+
+    T("Game:IsErased returns false for non-erased fly (type and Entity forms)",
+      Game():IsErased(EntityType.ENTITY_FLY, 0, 0) == false and Game():IsErased(p) == false)
+
+    local rv1 = EntityPickup.GetRandomPickupVelocity(centre())
+    local rng = RNG() rng:SetSeed(123456, 35)
+    local rv2 = EntityPickup.GetRandomPickupVelocity(centre(), rng, 0)
+    T("EntityPickup.GetRandomPickupVelocity returns a non-zero Vector and steps RNG",
+      rv1 ~= nil and type(rv1.X) == "number" and rv2 ~= nil and (rv2.X ~= 0 or rv2.Y ~= 0) and rng:GetSeed() ~= 123456)
+
+    local fam = Isaac.Spawn(EntityType.ENTITY_FAMILIAR, FamiliarVariant.BROTHER_BOBBY, 0, centre(), Vector(0, 0), p):ToFamiliar()
+    if fam then
+      local m1 = fam:GetMultiplier()
+      p:AddCollectible(CollectibleType.COLLECTIBLE_BFFS, 0, false)
+      local m2 = fam:GetMultiplier()
+      p:RemoveCollectible(CollectibleType.COLLECTIBLE_BFFS)
+      T("EntityFamiliar:GetMultiplier reflects base (1.0) and BFFS! (2.0)",
+        near(m1, 1.0) and near(m2, 2.0), tostring(m1) .. " -> " .. tostring(m2))
+      fam:Remove()
+    end
+
+    T("EntityPlayer:GetHeldEntity is nil when empty-handed", p:GetHeldEntity() == nil)
+
+    local ovs = Sprite()
+    ovs:Load("gfx/001.000_player.anm2", true)
+    ovs:PlayOverlay("HeadDown", true)
+    ovs:StopOverlay()
+    local stopped = not ovs:IsOverlayPlaying("HeadDown")
+    ovs:ContinueOverlay()
+    T("Sprite overlay helpers: StopOverlay, ContinueOverlay, IsOverlayEventTriggered",
+      stopped and ovs:IsOverlayPlaying("HeadDown") and ovs:IsOverlayEventTriggered("NoSuchEvent") == false)
+  end
+
   -- callbacks on it
   m:AddCallback(M.MC_PRE_STATUS_EFFECT_APPLY, function(_, status, ent, source, duration)
     seen.status = { status, ent and ent.Type, source and source.Type, duration }
@@ -375,6 +482,62 @@ do
   end
   T("POST_PICKUP_COLLISION ran when the player touched a coin (and took it)", seen.pcol and seen.pcol[1] == PickupVariant.PICKUP_COIN and seen.pcol[2] == EntityType.ENTITY_PLAYER,
     (seen.pcol and tostring(seen.pcol[2]) or "not fired") .. ", coins " .. coins .. "->" .. p:GetNumCoins())
+
+  -- Release 30 (issue #25): REPENTOGON table returns on MC_PRE_*_COLLISION.
+  -- CustomHealthAPI (Fiend Folio) returns `{}` on vanilla hearts; it must NOT
+  -- be coerced to truthy `ignore collision` by vanilla's lua_toboolean runner.
+  local dec = REPENTOGON.Extras and REPENTOGON.Extras.Misc and REPENTOGON.Extras.Misc.DecodePreCollision
+  if dec then
+    local function eq2(a1, a2, b1, b2) return a1 == b1 and a2 == b2 end
+    local s1, o1 = dec(nil)
+    local s2, o2 = dec(true)
+    local s3, o3 = dec(false)
+    local s4, o4 = dec({})
+    local s5, o5 = dec({ SkipCollisionEffects = true })
+    local s6, o6 = dec({ SkipCollisionEffects = true, Collide = false })
+    local s7, o7 = dec({ SkipCollisionEffects = true, Collide = true })
+    local s8, o8 = dec({ Collide = false })
+    local s9, o9 = dec({ Collide = true })
+    T("DecodePreCollision maps nil, booleans, and { Collide, SkipCollisionEffects } tables",
+      eq2(s1, o1, false, nil) and eq2(s2, o2, true, 1) and eq2(s3, o3, true, 0)
+      and eq2(s4, o4, false, nil) and eq2(s5, o5, true, 0) and eq2(s6, o6, true, 1)
+      and eq2(s7, o7, true, 0) and eq2(s8, o8, false, 1) and eq2(s9, o9, false, 0))
+  end
+
+  local empty_pre = function() return {} end
+  local post_heart = function(_, pickup, collider)
+    if collider and collider.Type == EntityType.ENTITY_PLAYER then seen.heart_post = true end
+  end
+  m:AddCallback(M.MC_PRE_PICKUP_COLLISION, empty_pre, PickupVariant.PICKUP_HEART)
+  m:AddCallback(M.MC_POST_PICKUP_COLLISION, post_heart, PickupVariant.PICKUP_HEART)
+  p:AddHearts(-2)
+  local hp0 = p:GetHearts()
+  seen.heart_post = false
+  local heart = Isaac.Spawn(EntityType.ENTITY_PICKUP, PickupVariant.PICKUP_HEART, HeartSubType.HEART_FULL, p.Position + Vector(4, 0), Vector(0, 0), nil)
+  for _ = 1, 90 do
+    if p:GetHearts() > hp0 then break end
+    wait(1)
+  end
+  T("MC_PRE_PICKUP_COLLISION returning {} still lets Isaac pick up a red heart and runs POST",
+    p:GetHearts() > hp0 and seen.heart_post == true,
+    "hearts " .. hp0 .. "->" .. p:GetHearts() .. ", post=" .. tostring(seen.heart_post))
+  if heart:Exists() then heart:Remove() end
+  m:RemoveCallback(M.MC_PRE_PICKUP_COLLISION, empty_pre)
+
+  local skip_pre = function() return { SkipCollisionEffects = true, Collide = false } end
+  m:AddCallback(M.MC_PRE_PICKUP_COLLISION, skip_pre, PickupVariant.PICKUP_HEART)
+  p:AddHearts(-2)
+  local hp1 = p:GetHearts()
+  seen.heart_post = false
+  local heart2 = Isaac.Spawn(EntityType.ENTITY_PICKUP, PickupVariant.PICKUP_HEART, HeartSubType.HEART_FULL, p.Position, Vector(0, 0), nil)
+  wait(15)
+  T("MC_PRE_PICKUP_COLLISION returning { SkipCollisionEffects = true, Collide = false } skips pickup and POST",
+    p:GetHearts() == hp1 and seen.heart_post == false,
+    "hearts " .. hp1 .. "->" .. p:GetHearts() .. ", post=" .. tostring(seen.heart_post))
+  if heart2:Exists() then heart2:Remove() end
+  m:RemoveCallback(M.MC_PRE_PICKUP_COLLISION, skip_pre)
+  m:RemoveCallback(M.MC_POST_PICKUP_COLLISION, post_heart)
+  p:AddHearts(2)
 end
 
 -- the mods have loaded, and the layer said so once

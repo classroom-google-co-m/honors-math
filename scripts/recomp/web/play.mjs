@@ -20,18 +20,34 @@
 // frames (the drivers), ?autoplay=1 skips the Play button (headless runs),
 // ?persist=0 turns the save store off, ISAAC_*=... goes into the module's ENV.
 const $ = (id) => document.getElementById(id);
-import { createEditFileMenu, createPaperMenu, createMenuTag, sampleReadout, saveFileKind, setIniOption, consoleRowStep, rowFramesState } from './menu_overlay.mjs';
+import { createEditFileMenu, createPaperMenu, createMenuTag, sampleReadout, saveFileKind, setIniOption, consoleRowStep, rowFramesState, isRunSaveKey, buildCrashIssueUrl } from './menu_overlay.mjs';
 import { zipStore, unzip } from './zip.mjs';
 import { createModsMenu, openModDb, listMods, setModEnabled, MODS_DB } from './mods.mjs';
 import { createPackStore, createPackDownloader, createModUpdater } from './mods.mjs';
 import { createModBrowser } from './mod_browser.mjs';
 import { createPadKeys } from './gamepad.mjs';
-import { createTouchControls } from './touch_controls.mjs';
+import { createTouchControls, sticksTagShown } from './touch_controls.mjs';
+import { normalizeCoopCode, coopInviteUrl, resolveSignalUrl, createVirtualPadRegistry, createCoopHost, startCoopGuest, ALL_UNLOCKED_MASK, isCharUnlocked, buildUnlockMask } from './coop.mjs';
+import { createCoopMenu } from './coop_menu.mjs';
+await (async () => {
 // The page's own folder. Relative to document.baseURI, not location.href: inside the
 // .svg build the page is an iframe's srcdoc, whose location is about:srcdoc (not a
 // base any URL can be resolved against) and whose base URL is the .svg's.
 const ROOT = new URL('.', document.baseURI).pathname.replace(/\/$/, '');
 const params = new URLSearchParams(location.search);
+// Issue #28: Online Multiplayer guest fast-path (?coop=XXXXXX). Joins the host's
+// WebRTC stream directly in <1s without JSPI/WebGL2 checks or Wasm/archive downloads.
+const coopGuestCode = typeof normalizeCoopCode === 'function' ? normalizeCoopCode(params.get('coop')) : null;
+if (coopGuestCode && typeof startCoopGuest === 'function') {
+  if (typeof window !== 'undefined' && window.__isaacPortableData) window.__isaacPortableData.onProgress = null;
+  startCoopGuest({
+    code: coopGuestCode,
+    stage: $('stage'),
+    signalUrl: resolveSignalUrl(params),
+    touchPreferred: params.get('touch') === '1' || (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches),
+  });
+  return;
+}
 // The pipeline's defaults: ISAAC_YIELD=1 selects the live page and, with no
 // frames=, an unlimited budget. Applied through hooks.params (round 76) rather
 // than by rewriting the address bar, which used to leave ?ISAAC_YIELD=1 in a
@@ -56,13 +72,17 @@ const canvas = $('canvas'), overlay = $('overlay'), playBtn = $('play'), statusE
 const STATS = params.get('stats') === '1';
 if (STATS) { $('fps').hidden = false; $('stages').hidden = false; overlay.classList.add('stats'); }
 let moduleReady = false, bootReady = false, mainStarted = false, gameReady = false, audioOutput = null;
-let errorShown = false;
+let errorShown = false, lastError = null, lastEnabledMods = null;
+let coopHost = null, coopMenu = null, coopDismissedOnOnline = false, activeCoopGuest = null, savedGuestAudioGain = null;
+const coopOpen = () => !!(coopMenu && coopMenu.isOpen());
+const coopGuestActive = () => !!activeCoopGuest;
+let sticksTag = null, touchControls = null, lastStill = false;
 overlay.setAttribute('aria-busy', 'true');
 $('bar').setAttribute('aria-label', 'Startup progress');
 if (params.get('saves') === '1') $('saves-btn').hidden = false;
 const pageInputTarget = (target) => target && (target.isContentEditable
   || (target.closest && target.closest('input, textarea, select, [data-touch-ui]')));
-document.addEventListener('pointerdown', (ev) => { if (!$('saves').open && !pageInputTarget(ev.target)) canvas.focus(); });
+document.addEventListener('pointerdown', (ev) => { if (!$('saves').open && !coopGuestActive() && !pageInputTarget(ev.target)) canvas.focus(); });
 // Fullscreen contains the game and touch controls, including letterbox controls.
 const toggleFullscreen = async () => {
   if (document.fullscreenElement) { await document.exitFullscreen(); return false; }
@@ -97,10 +117,10 @@ window.isaacConsoleOpen = consoleOpen;                    // the drivers look at
 window.addEventListener('keydown', (ev) => {
   if (pageInputTarget(ev.target)) return;
   if ((ev.code === 'KeyF' || ev.code === 'KeyN') && consoleOpen()) return;
-  if (ev.code === 'KeyF' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !(window.isaacEditFileMenu && window.isaacEditFileMenu.isOpen())
+  if (ev.code === 'KeyF' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !coopOpen() && !coopGuestActive() && !(window.isaacEditFileMenu && window.isaacEditFileMenu.isOpen())
     && !(window.isaacModsMenu && window.isaacModsMenu.isOpen())) toggleFullscreen().catch(() => {});
   // N flips the FPS readout (round 52c-e; unbound in the game's default keys); the key still reaches the game
-  if (ev.code === 'KeyN' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && window.isaacEditFileMenu && !window.isaacEditFileMenu.isOpen()
+  if (ev.code === 'KeyN' && !ev.repeat && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$('saves').open && !coopOpen() && !coopGuestActive() && window.isaacEditFileMenu && !window.isaacEditFileMenu.isOpen()
     && !(window.isaacModsMenu && window.isaacModsMenu.isOpen())) window.isaacEditFileMenu.toggleFps();
 });
 const mb = (n) => (n / 1048576).toFixed(1);
@@ -212,9 +232,11 @@ function renderMeasured(bar, fill, percentage, trail, stats) {
 }
 // Technical preparation details are visible only with ?stats=1.
 function setStatus(text, detail) {
-  statusEl.textContent = STATS ? (detail || text)
+  const next = STATS ? (detail || text)
     : gameReady || overlay.classList.contains('ready-to-play') ? '' : 'Loading...';
-  statusEl.title = STATS ? (detail || text) : '';
+  const nextTitle = STATS ? (detail || text) : '';
+  if (statusEl.textContent !== next) statusEl.textContent = next;
+  if (statusEl.title !== nextTitle) statusEl.title = nextTitle;
 }
 
 // ---- the portable provider (round 70) ----------------------------------------
@@ -223,8 +245,16 @@ function setStatus(text, detail) {
 // chunked build, so the reader Worker still fetches in parallel) or with bytes (the
 // single-file build, which has them inline). Absent, everything below is unchanged.
 const portable = (typeof window !== 'undefined' && window.isaacPortable) || null;
-if (portable && typeof portable.progress === 'function' && window.__isaacPortableData)
-  window.__isaacPortableData.onProgress = render;
+
+// Wire basic error-panel buttons before the capability check so an early
+// unsupported-browser notice has working Reload / Copy log / Dismiss controls.
+if ($('copylog-btn')) $('copylog-btn').addEventListener('click', () => {
+  const text = (window.isaacLog || []).join('\n');
+  const done = () => { $('copylog-btn').textContent = 'Copied'; };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => {});
+});
+if ($('reload-btn')) $('reload-btn').addEventListener('click', () => location.reload());
+if ($('dismiss-btn')) $('dismiss-btn').addEventListener('click', () => { $('error').hidden = true; });
 
 // Check actual APIs before starting the pipeline, not browser names or versions.
 // The native engine still requires JSPI and a WebGL 2 context.
@@ -232,7 +262,7 @@ let runtimeError = '';
 let gpuRenderer = 'gpu?';   // read off the probe context below, for the frame-rate line's machine note
 if (typeof WebAssembly === 'undefined' || typeof WebAssembly.Suspending !== 'function'
   || typeof WebAssembly.promising !== 'function') {
-  runtimeError = 'This game requires WebAssembly JavaScript Promise Integration (JSPI). Update your browser or use a browser with JSPI support.';
+  runtimeError = 'This game requires WebAssembly JavaScript Promise Integration (JSPI), which this browser does not support yet (iOS 18 Safari does not support JSPI). Use Chrome 137+, Edge 137+, Firefox 153+, or Safari 27 / iOS 27+.';
 } else {
   let gl = null;
   try { gl = document.createElement('canvas').getContext('webgl2'); } catch { /* unsupported or disabled */ }
@@ -247,9 +277,115 @@ if (typeof WebAssembly === 'undefined' || typeof WebAssembly.Suspending !== 'fun
   }
 }
 if (runtimeError) {
-  showError('Browser not supported', runtimeError);
-  throw new Error(runtimeError);
+  if (window.__isaacPortableData) window.__isaacPortableData.onProgress = null;
+  for (const id of ['bar', 'percentage', 'loader-isaac', 'status']) { const el = $(id); if (el) el.hidden = true; }
+  showError('Browser not supported', runtimeError, false, { unsupported: true });
+  return;
 }
+if (portable && typeof portable.progress === 'function' && window.__isaacPortableData)
+  window.__isaacPortableData.onProgress = render;
+
+// ---- Issue #48: self-updating Service Worker for offline fresh navigation ----
+function shouldRegisterServiceWorker(loc) {
+  if (!loc) return false;
+  const proto = String(loc.protocol || '').toLowerCase();
+  const host = String(loc.hostname || '').toLowerCase();
+  if (proto === 'file:' || proto === 'about:' || proto === 'blob:' || proto === 'data:') return false;
+  if (host === 'cdn.jsdelivr.net' || host.endsWith('.jsdelivr.net')) return false;
+  if (proto === 'https:') return !!host;
+  if (proto === 'http:') return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  return false;
+}
+if (typeof window !== 'undefined') window.isaacShouldRegisterSw = shouldRegisterServiceWorker;
+
+function registerOfflineServiceWorker() {
+  try {
+    if (typeof navigator === 'undefined' || !navigator || !navigator.serviceWorker
+      || typeof navigator.serviceWorker.register !== 'function') return;
+    if (!shouldRegisterServiceWorker(location)) return;
+    if (params.get('sw') === '0') return;
+    const swUrl = new URL('./sw.js', document.baseURI);
+    if (location.origin && swUrl.origin !== location.origin) return;
+    let synced = false;
+    const syncPayload = () => {
+      if (synced) return;
+      const ctrl = navigator.serviceWorker.controller;
+      if (!ctrl || typeof ctrl.postMessage !== 'function') return;
+      synced = true;
+      const pdata = typeof window !== 'undefined' && window.__isaacPortableData;
+      const activeBases = [];
+      const warmUrls = [];
+      const probeUrls = [];
+      if (pdata && Array.isArray(pdata.streams)) {
+        for (let s = 0; s < pdata.streams.length; s++) {
+          const st = pdata.streams[s];
+          const base = st && (st.base || pdata.base);
+          if (!base) continue;
+          try {
+            const resolved = new URL(base.replace(/\/+$/, '') + '/', document.baseURI).href;
+            if (!activeBases.includes(resolved)) activeBases.push(resolved);
+            if (st.gz && Array.isArray(st.stored)) {
+              for (let i = 0; i < st.stored.length; i++) {
+                const v = st.v && st.v[i];
+                warmUrls.push(resolved + st.tag + i + '.bin' + (v ? '?v=' + v : ''));
+              }
+            } else if (!st.gz && Array.isArray(st.stored) && st.stored.length && portable && portable.ranges && portable.ranges()) {
+              const n = st.stored.length;
+              const picks = [0, Math.floor(n / 3), Math.floor((2 * n) / 3), n - 1]
+                .filter((val, idx, arr) => val >= 0 && val < n && arr.indexOf(val) === idx);
+              for (const i of picks) {
+                const v = st.v && st.v[i];
+                const u = resolved + st.tag + i + '.bin' + (v ? '?v=' + v : '');
+                probeUrls.push({ url: u, start: 0, end: 1023 }, { url: u, start: 512, end: 1535 });
+              }
+            }
+          } catch { /* ignore invalid base */ }
+        }
+      }
+      try {
+        ctrl.postMessage({
+          type: 'ISAAC_SYNC',
+          shellUrl: location.href,
+          activeBases,
+          warmUrls,
+          probeUrls,
+        });
+      } catch { /* SW gone */ }
+    };
+    const scheduleSync = () => {
+      const readyP = portable && portable.ready ? portable.ready.catch(() => {}) : Promise.resolve();
+      readyP.then(() => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        syncPayload();
+      });
+    };
+    if (typeof navigator.serviceWorker.addEventListener === 'function') {
+      navigator.serviceWorker.addEventListener('controllerchange', scheduleSync, { once: true });
+    }
+    navigator.serviceWorker.register(swUrl.href, { updateViaCache: 'none' }).then((reg) => {
+      if (!reg) return;
+      if (reg.waiting && typeof reg.waiting.postMessage === 'function') {
+        try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
+      }
+      if (typeof reg.addEventListener === 'function') {
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw || typeof nw.addEventListener !== 'function') return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              try { nw.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
+            }
+          });
+        });
+      }
+      if (navigator.serviceWorker.controller) scheduleSync();
+      else if (navigator.serviceWorker.ready && typeof navigator.serviceWorker.ready.then === 'function') {
+        navigator.serviceWorker.ready.then(scheduleSync).catch(() => {});
+      }
+    }).catch(() => { /* SW unavailable or blocked */ });
+  } catch { /* zero errors when Service Worker API is unavailable */ }
+}
+registerOfflineServiceWorker();
 
 // ---- manifest + index: the totals, the versions ------------------------------
 let manifest = null;
@@ -311,7 +447,8 @@ hooks.onModPackWait = (waiting) => {
 };
 hooks.onAudioReady = (A) => {
   audioOutput = A.outputGain;
-  audioOutput.gain.value = gameReady && !document.hidden ? 1 : 0;
+  audioOutput.gain.value = gameReady && !document.hidden && !coopGuestActive() ? 1 : 0;
+  if (coopHost && typeof coopHost.syncAudio === 'function') coopHost.syncAudio();
 };
 // a single-file build answers with bytes, not URLs: the reader Worker would have
 // nothing to fetch, so it is not started
@@ -407,14 +544,141 @@ hooks.fetchBytes = async (url) => {
   if (expected && got !== expected) console.warn(`${rel}: ${got} bytes, the index says ${expected}`);
   return out;
 };
+function deviceMemoryGb() {
+  try {
+    const dm = typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) : NaN;
+    return dm > 0 ? dm : 0;
+  } catch { return 0; }
+}
+function isLowRamDevice() {
+  try {
+    const dm = deviceMemoryGb();
+    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+    return (dm > 0 && dm <= 4) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  } catch { return false; }
+}
+function lowRamTier() {
+  const p = params.get('ISAAC_LOW_RAM');
+  if (p === '0') return 0;
+  if (p === '2') return 2;
+  if (p === '1') return 1;
+  const dm = deviceMemoryGb();
+  if (dm > 0 && dm <= 2) return 2;
+  return isLowRamDevice() ? 1 : 0;
+}
+function moduleImportsMemory(mod) {
+  try {
+    return !!(mod && typeof WebAssembly !== 'undefined' && typeof WebAssembly.Module === 'function'
+      && typeof WebAssembly.Module.imports === 'function'
+      && WebAssembly.Module.imports(mod).some((imp) => imp && imp.kind === 'memory'));
+  } catch { return false; }
+}
+function createAdaptiveWasmMemory() {
+  const tier = lowRamTier();
+  const lowRam = tier >= 1;
+  // R39 (#41): compact 128 MiB (2048-page) Wasm module min lets 2 GB Android
+  // tablets cascade cleanly down to 128/256 MiB without RangeError OOM while
+  // keeping desktop (> 4 GB) at 384/2047 MiB unchanged.
+  const tiers = tier >= 2
+    ? [{ initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }, { initial: 2048, maximum: 4096 }]
+    : tier === 1
+      ? [{ initial: 3584, maximum: 16384 }, { initial: 3072, maximum: 12288 }, { initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }]
+      : [{ initial: 6144, maximum: 32767 }, { initial: 3584, maximum: 16384 }, { initial: 3072, maximum: 12288 }, { initial: 2560, maximum: 8192 }, { initial: 2304, maximum: 6144 }, { initial: 2048, maximum: 5120 }, { initial: 2048, maximum: 4096 }];
+  let lastErr = null;
+  for (let i = 0; i < tiers.length; i++) {
+    const t = tiers[i];
+    try {
+      const mem = new WebAssembly.Memory(t);
+      window.isaacWasmMemoryStats = {
+        initialPages: t.initial, maximumPages: t.maximum,
+        initialMiB: t.initial / 16, maximumMiB: Math.floor(t.maximum / 16),
+        lowRam, lowRamTier: tier, retries: i,
+      };
+      return mem;
+    } catch (e) {
+      lastErr = e;
+      if (!(e instanceof RangeError || (e && e.name === 'RangeError'))) throw e;
+    }
+  }
+  throw lastErr || new RangeError('WebAssembly.Memory allocation failed');
+}
+let compiledWasm = null;
+async function compilePortableWasm() {
+  const st = stages.module;
+  st.received = 0; render();
+  if (typeof portable.streamFor === 'function' && typeof WebAssembly.compileStreaming === 'function' && typeof Response === 'function') {
+    const stream = portable.streamFor('boot.wasm');
+    if (stream) {
+      try {
+        const mod = await WebAssembly.compileStreaming(new Response(stream, { headers: { 'Content-Type': 'application/wasm' } }));
+        st.received = st.total || st.received; st.done = true; render();
+        window.isaacWasmStreamed = true;
+        return mod;
+      } catch (streamErr) {
+        // Issue #36: Blink collapses ReadableStream pull() failures into an opaque
+        // "Network error: Failed to read from a ReadableStream." message; log the
+        // real underlying provider error and fall back to buffered compile.
+        const detail = (portable && portable.lastStreamError) || (streamErr && streamErr.message) || String(streamErr);
+        console.warn(`[wasm] streaming compile failed (${detail}); falling back to buffered compile`);
+        if (Array.isArray(window.isaacLog)) window.isaacLog.push(`[wasm] streaming compile failed: ${detail}`);
+      }
+    }
+  }
+  if (typeof WebAssembly.compile === 'function') {
+    let bytes = await portable.bytesFor('boot.wasm', 0, 0);
+    st.received = bytes.length; st.done = true; render();
+    const mod = await WebAssembly.compile(bytes);
+    try { if (bytes.buffer && typeof bytes.buffer.transfer === 'function' && !bytes.buffer.detached) bytes.buffer.transfer(0); } catch { /* GC reclaims */ }
+    bytes = null;
+    window.isaacWasmStreamed = false;
+    return mod;
+  }
+  return null;
+}
+hooks.prepareWasm = async (cfg) => {
+  if (!portable) return;
+  try {
+    compiledWasm = await compilePortableWasm();
+    if (compiledWasm && !cfg.wasmMemory && typeof WebAssembly.Memory === 'function' && moduleImportsMemory(compiledWasm)) {
+      cfg.wasmMemory = createAdaptiveWasmMemory();
+    }
+  } catch (e) {
+    const rawMsg = (e && e.message) || String(e);
+    const detail = /Failed to read from a ReadableStream/i.test(rawMsg) && portable && portable.lastStreamError
+      ? portable.lastStreamError : rawMsg;
+    showError('The module failed to load', detail);
+    throw e;
+  }
+};
 hooks.instantiateWasm = (info, receive) => {
   (async () => {
     const st = stages.module;
+    if (compiledWasm) {
+      const mod = compiledWasm;
+      compiledWasm = null;
+      const res = await WebAssembly.instantiate(mod, info);
+      const instance = res && res.instance ? res.instance : res;
+      moduleReady = true; st.done = true; render();
+      setStatus('loading');
+      receive(instance, mod);
+      return;
+    }
     st.received = 0; render();
     if (portable) {
-      // no server to stream from: the bytes are inline or in a chunk, so the
-      // module is compiled from them directly (no instantiateStreaming, and so
-      // none of round 40's code-cache benefit -- a portable build pays that)
+      // Stream-compile when available so no 45 MB contiguous Uint8Array is allocated
+      // (#33), and detach bytes before WebAssembly.instantiate allocates linear memory (#34).
+      const mod = await compilePortableWasm();
+      if (mod) {
+        if (info && info.env && !info.env.memory && typeof WebAssembly.Memory === 'function' && moduleImportsMemory(mod)) {
+          info.env.memory = createAdaptiveWasmMemory();
+        }
+        const res = await WebAssembly.instantiate(mod, info);
+        const instance = res && res.instance ? res.instance : res;
+        moduleReady = true; render();
+        setStatus('loading');
+        receive(instance, mod);
+        return;
+      }
       const bytes = await portable.bytesFor('boot.wasm', 0, 0);
       st.received = bytes.length; st.done = true; render();
       const { instance, module } = await WebAssembly.instantiate(bytes, info);
@@ -449,6 +713,7 @@ hooks.instantiateWasm = (info, receive) => {
 let moduleRef = null;
 hooks.beforeMain = (m) => new Promise((resolve) => {
   bootReady = true;
+  if (portable && typeof portable.startPrefetch === 'function') portable.startPrefetch();
   moduleRef = m;
   stages.boot.done = true; render();
   const start = () => {
@@ -479,24 +744,27 @@ hooks.beforeMain = (m) => new Promise((resolve) => {
     // browser's default attributes (antialias and alpha on, no stencil, no
     // preserved drawing buffer), and the engine's own request was then ignored.
     const machine = ` -- ${navigator.hardwareConcurrency || '?'} cores, ${navigator.deviceMemory || '?'} GB, ${gpuRenderer}`;
+    const fpsEl = $('fps');
     setInterval(() => {
       const f = window.isaacFrame || 0, t = performance.now();
       if (f <= 0) return;
       const nr = window.isaacYieldNoRaf || 0, nrDelta = nr - lastNoRaf; lastNoRaf = nr;
       const fps = (f - last) * 1000 / Math.max(1, t - lastT);
       last = f; lastT = t;
-      recent.push(fps); if (recent.length > 10) recent.shift();
-      const med = [...recent].sort((a, b) => a - b)[Math.floor(recent.length / 2)];
       if (first) { first = false; render(); }
-      const note = document.hidden ? ' -- paused while hidden' : (nrDelta > 0 ? ` -- no animation frames (${nrDelta} timer tick(s) this second: occluded?)` : '');
       // the game's logic counter (Game+0x264f8): 30 a second at full speed, whatever the frame count says
       let ticks = null;
       try { const G = window.isaacGuest, game = G && G.u32(0x00c71678); if (game) ticks = G.u32(game + 0x264f8); } catch { /* the guest is not up */ }
       const { speed } = sampleReadout(readout, { frames: f, ticks, ms: t });
-      const slow = speed == null ? '' : `, the game at ${Math.round(speed * 100)}% speed`;
-      const line = `${fps.toFixed(0)} fps${slow} (median of the last ${recent.length} s: ${med.toFixed(0)}) -- frame ${f}${note}`;
-      if (gameReady) setStatus('running', line + machine);
-      const fpsEl = $('fps'); fpsEl.textContent = line; fpsEl.title = line + machine;   // the header's, live during play
+      if (STATS) {
+        recent.push(fps); if (recent.length > 10) recent.shift();
+        const med = [...recent].sort((a, b) => a - b)[Math.floor(recent.length / 2)];
+        const note = document.hidden ? ' -- paused while hidden' : (nrDelta > 0 ? ` -- no animation frames (${nrDelta} timer tick(s) this second: occluded?)` : '');
+        const slow = speed == null ? '' : `, the game at ${Math.round(speed * 100)}% speed`;
+        const line = `${fps.toFixed(0)} fps${slow} (median of the last ${recent.length} s: ${med.toFixed(0)}) -- frame ${f}${note}`;
+        if (gameReady) setStatus('running', line + machine);
+        fpsEl.textContent = line; fpsEl.title = line + machine;   // the header's, live during play
+      }
       editMenu.setFps(fps, speed);                                                          // the in-game FPS VIEWER, when on
     }, 1000);
     watchScreen();
@@ -509,8 +777,10 @@ hooks.beforeMain = (m) => new Promise((resolve) => {
   playBtn.focus();
   playBtn.addEventListener('click', start, { once: true });
 });
+const FATAL_LOG = /^\s*TRAP in |^RESULT: aborted|module instantiation failed|lazy (read|pread) FAILED/;
 hooks.onLog = (line) => {
-  if (line.startsWith('=== ')) {
+  if (!line) return;
+  if (line.charCodeAt(0) === 61 && line.startsWith('=== ')) {
     const name = line.slice(4, -4);
     if (name === 'layout') { stages.image.done = true; }
     else if (name === 'host boot (IAT + TEB + TLS + _initterm)') { stages.archives.done = true; stages.boot.received = 1; }
@@ -520,8 +790,8 @@ hooks.onLog = (line) => {
     render();
     return;
   }
-  if (/^\s*isaac_boot_init -> /.test(line)) { stages.boot.done = true; render(); }
-  if (/^\s*TRAP in |^RESULT: aborted|module instantiation failed|lazy (read|pread) FAILED/.test(line)) showError('The module stopped', line.trim());
+  if (!stages.boot.done && line.indexOf('isaac_boot_init -> ') >= 0 && /^\s*isaac_boot_init -> /.test(line)) { stages.boot.done = true; render(); }
+  if ((line.indexOf('TRAP') >= 0 || line.indexOf('RESULT') >= 0 || line.indexOf('failed') >= 0 || line.indexOf('FAILED') >= 0) && FATAL_LOG.test(line)) showError('The module stopped', line.trim());
 };
 window.isaacPageHooks = hooks;
 
@@ -535,24 +805,62 @@ function unlockAudio(m, focus = true) {
     if (!m.isaacAudio) m.isaacAudio = { ctx: null, buffers: new Map(), sources: new Map() };
     if (!m.isaacAudio.ctx) m.isaacAudio.ctx = new C();
     if (m.isaacAudio.ctx.state === 'suspended') m.isaacAudio.ctx.resume();
+    if (coopHost && typeof coopHost.syncAudio === 'function') coopHost.syncAudio();
   } catch (e) { /* audio never blocks the game */ }
   if (focus) canvas.focus();
 }
 
 // ---- the error / ended panel ----------------------------------------------------
-function showError(title, text, ended = false) {
+// Issue #42: distinguish offline/network load failures from mod crashes so an
+// offline launch never blames mods or shows "Reload without mods".
+function isOfflineError(title, text) {
+  const s = `${title || ''} ${text || ''}`;
+  if (/lazy (?:read|pread) FAILED/i.test(s)) {
+    try { if (typeof navigator !== 'undefined' && navigator.onLine === false) return true; } catch { /* ignore */ }
+    return /offline|Failed to fetch|NetworkError|Load failed|no bytes|reader had no bytes/i.test(s);
+  }
+  if (/\b(?:offline|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_NAME_NOT_RESOLVED)\b|Failed to fetch|NetworkError|Load failed|fetch failed|portable chunks|could not be fetched|unavailable offline/i.test(s)) {
+    return true;
+  }
+  try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false
+      && !/^\s*TRAP in |Aborted\(|OUT OF MEMORY/i.test(String(text || ''))) return true;
+  } catch { /* ignore */ }
+  return false;
+}
+window.isaacIsOfflineError = isOfflineError;
+
+function showError(title, text, ended = false, opts = null) {
   if (errorShown && !ended) return;
+  const unsupported = !!(opts && opts.unsupported);
+  const offline = !ended && !unsupported && isOfflineError(title, text);
+  if (offline) {
+    try { localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
+  }
   errorShown = true;
-  renderProgress();
+  const shownTitle = offline ? 'You appear to be offline' : title;
+  const shownText = offline
+    ? (text ? `Check your internet connection and reload. (${text})` : 'Check your internet connection and reload.')
+    : (text || '');
+  lastError = { title: shownTitle, text: shownText, ended: !!ended, offline };
+  if (!unsupported) renderProgress();
   overlay.setAttribute('aria-busy', 'false');
   const panel = $('error');
   panel.className = ended ? 'ended' : '';
-  $('error-title').textContent = title;
-  $('error-text').textContent = text || '';
-  $('errlog').textContent = crashExcerpt(window.isaacLog || []).join('\n');
+  if (panel.style) panel.style.maxHeight = unsupported ? '92%' : '';
+  $('error-title').textContent = shownTitle;
+  $('error-text').textContent = shownText;
+  if ($('errlog')) {
+    $('errlog').textContent = unsupported ? '' : crashExcerpt(window.isaacLog || []).join('\n');
+    $('errlog').hidden = unsupported || offline;
+  }
+  if ($('copylog-btn')) $('copylog-btn').hidden = unsupported || offline;
+  if ($('issue-btn')) $('issue-btn').hidden = !!ended || unsupported || offline;
+  if (offline && $('nomods-btn')) $('nomods-btn').hidden = true;
+  if (offline && $('clearrun-btn')) $('clearrun-btn').hidden = true;
   panel.hidden = false;
-  // a stop with mods on: the way out is on the panel, not behind the game's own menu
-  if (!ended) offerNoMods();
+  // a stop with mods on or a corrupt suspended run: both ways out are on the panel
+  if (!ended && !unsupported && !offline) { offerNoMods(); offerClearRun(); }
 }
 
 // ---- starting without mods (round 101) -------------------------------------------
@@ -592,10 +900,54 @@ async function turnModsOff() {
 window.isaacTurnModsOff = turnModsOff;
 function offerNoMods() {
   const btn = $('nomods-btn');
-  if (!btn || !btn.hidden) return;
   modsThatAreOn().then((on) => {
-    if (!on.length) return;
+    lastEnabledMods = on;
+    // Re-arm BOOT_MARK on fatal modded crashes so even a manual browser reload
+    // offers one-click safe-mode recovery without wiping saves.
+    if (on.length) { try { localStorage.setItem(BOOT_MARK, String(Date.now())); } catch { /* no storage */ } }
+    if (!btn || !btn.hidden || !on.length) return;
     btn.textContent = on.length === 1 ? 'Reload without the mod' : `Reload without the ${on.length} mods`;
+    btn.hidden = false;
+  }, () => {});
+}
+// Issue #31 safeguard: a suspended run (gamestate*.dat / rerunstate*.dat) left over from
+// a removed mod can crash on load. Deleting only those keys recovers the game while
+// preserving persistentgamedata*.dat, save_backups/* and options.ini.
+async function runSavesInStore() {
+  if (typeof indexedDB === 'undefined' || typeof isRunSaveKey !== 'function') return [];
+  const dbs = (indexedDB.databases ? await indexedDB.databases().catch(() => null) : null);
+  if (dbs && !dbs.some((d) => d.name === SAVE_DB)) return [];
+  let db = null;
+  try { db = await openStore(); } catch { return []; }
+  if (!db) return [];
+  try {
+    return (await readAllSaves(db)).filter((it) => isRunSaveKey(it.key, it.src));
+  } catch { return []; } finally { try { db.close(); } catch { /* gone */ } }
+}
+async function clearSavedRuns() {
+  if (typeof isRunSaveKey !== 'function') return 0;
+  let db = null;
+  try { db = await openStore(); } catch { return 0; }
+  if (!db) return 0;
+  try {
+    const victims = (await readAllSaves(db)).filter((it) => isRunSaveKey(it.key, it.src));
+    if (!victims.length) return 0;
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(SAVE_STORE, 'readwrite'), st = tx.objectStore(SAVE_STORE);
+      for (const it of victims) st.delete(it.key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    console.log(`[saves] cleared ${victims.length} suspended run file(s); persistent progress preserved`);
+    return victims.length;
+  } finally { try { db.close(); } catch { /* gone */ } }
+}
+window.isaacClearSavedRuns = clearSavedRuns;
+function offerClearRun() {
+  const btn = $('clearrun-btn');
+  if (!btn || !btn.hidden) return;
+  runSavesInStore().then((runs) => {
+    if (!runs.length) return;
     btn.hidden = false;
   }, () => {});
 }
@@ -615,10 +967,12 @@ function askAboutLastBoot(on) {
     btn.hidden = false;
     again.textContent = 'Try again';
     $('reload-btn').hidden = true; $('copylog-btn').hidden = true;
+    if ($('issue-btn')) $('issue-btn').hidden = true;
     panel.hidden = false;
     again.addEventListener('click', () => {
       again.textContent = was; btn.hidden = true;
       $('reload-btn').hidden = false; $('copylog-btn').hidden = false;
+      if ($('issue-btn')) $('issue-btn').hidden = false;
       resolve();
     }, { once: true });
   });
@@ -629,50 +983,134 @@ function askAboutLastBoot(on) {
 // the cause had scrolled out of the panel. The excerpt is the 18 lines before
 // the first line of a stop, and the stop's own lines; Copy log has the rest.
 function crashExcerpt(lines) {
-  const stop = /\[isaac\]\[(?:crt|TRAP|c\+\+|k32)\]|\[isaac\]\[heap\] (?:OUT OF MEMORY|double free)|\[isaac\] =+ STOPPING|\[isaac\] reason:|\bnot found in\b|Unable to interpret GL_VERSION|No provider of|^\s*TRAP in |RESULT: |Aborted\(/;
+  const stop = /\[isaac\]\[(?:crt|TRAP|c\+\+|k32)\]|\[isaac\]\[heap\] (?:OUT OF MEMORY|double free)|\[isaac\] =+ STOPPING|\[isaac\] reason:|\bnot found in (?!the XInput DLL\b)|Unable to interpret GL_VERSION|No provider of|^\s*TRAP in |RESULT:\s*(?:aborted|main trapped|boot trapped)|Aborted\(|lazy (?:read|pread) FAILED|module instantiation failed/;
   const report = /^\[isaac\]\[(?:dispatch|fastpath|audio|audio-web|threads|input|web-gl|gl|profile|heap|stub|mod)\]|^\[isaac\]\s+\d+ x |stub report|^\s+\d+ x sub_/;
   const first = lines.findIndex((l) => stop.test(l));
   if (first < 0) return lines.slice(-24);
-  const before = lines.slice(Math.max(0, first - 18), first);
-  const after = lines.slice(first).filter((l) => stop.test(l) || !report.test(l)).slice(0, 12);
+  let last = first;
+  for (let i = lines.length - 1; i > first; i--) if (stop.test(lines[i])) { last = i; break; }
+  const anchor = last > first + 24 ? last : first;
+  const before = lines.slice(Math.max(0, anchor - 18), anchor);
+  const after = lines.slice(anchor).filter((l) => stop.test(l) || !report.test(l)).slice(0, 12);
   return before.concat(after);
 }
 window.isaacCrashExcerpt = crashExcerpt;
 
 // Portrait touch play: the black around the picture takes the room's colours.
-// A 48x27 copy of the picture, a few times a second, shown blurred and dimmed
-// behind the stage (the GL context keeps its drawing buffer, so a copy can be
-// taken whenever).
+// A 48x27 copy of the picture, sampled synchronously inside hooks.onPresent
+// (right before WebGL yields its drawing buffer, so preserveDrawingBuffer:false
+// works seamlessly on portrait phones too). Zero rAF loop; zero work on desktop
+// and landscape.
+let syncAmbient = () => {};
 (function ambientLight() {
   try {
-    if (typeof matchMedia !== 'function' || typeof requestAnimationFrame !== 'function') return;
+    if (typeof matchMedia !== 'function') return;
     const upright = matchMedia('(orientation: portrait)');
     const el = document.createElement('canvas');
     el.id = 'ambient'; el.width = 48; el.height = 27; el.hidden = true;
     el.setAttribute('aria-hidden', 'true');
     $('stage').parentNode.insertBefore(el, $('stage'));
     const g = el.getContext('2d');
-    let n = 0;
-    const step = () => {
-      requestAnimationFrame(step);
-      const on = gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
+    if (!g) return;
+    const srcCanvas = $('canvas');
+    const ambTier = lowRamTier();
+    const ambStep = ambTier === 1 ? 24 : 8;
+    let on = false, dirty = false;
+    const wanted = () => ambTier < 2 && gameReady && upright.matches && document.documentElement.classList.contains('isaac-touch-ready');
+    syncAmbient = () => {
+      on = wanted();
+      if (on) dirty = true;
       if (el.hidden === on) el.hidden = !on;
-      if (on && ++n % 8 === 0) { try { g.drawImage($('canvas'), 0, 0, el.width, el.height); } catch { /* not drawable yet */ } }
     };
-    requestAnimationFrame(step);
+    hooks.onPresent = (n) => {
+      if (typeof syncOnlineMenu === 'function') syncOnlineMenu();
+      if (coopHost && typeof coopHost.onPresent === 'function') coopHost.onPresent();
+      if (!on) return;
+      if (dirty || (ambStep === 8 ? (n & 7) === 0 : (n % ambStep) === 0)) {
+        dirty = false;
+        try { g.drawImage(srcCanvas, 0, 0, el.width, el.height); } catch { /* not drawable yet */ }
+      }
+    };
+    if (typeof upright.addEventListener === 'function') upright.addEventListener('change', syncAmbient);
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(syncAmbient).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    }
+    syncAmbient();
   } catch { /* decoration */ }
 })();
-$('copylog-btn').addEventListener('click', () => {
-  const text = (window.isaacLog || []).join('\n');
-  const done = () => { $('copylog-btn').textContent = 'Copied'; };
-  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => {});
-});
-$('reload-btn').addEventListener('click', () => location.reload());
+if (!hooks.onPresent) hooks.onPresent = () => {
+  if (typeof syncOnlineMenu === 'function') syncOnlineMenu();
+  if (coopHost && typeof coopHost.onPresent === 'function') coopHost.onPresent();
+};
 // a page whose markup was built before round 101 has no such button: made here
 if (!$('nomods-btn')) {
   const b = document.createElement('button');
   b.id = 'nomods-btn'; b.type = 'button'; b.hidden = true; b.textContent = 'Reload without mods';
   $('reload-btn').insertAdjacentElement('afterend', b);
+}
+if (!$('clearrun-btn')) {
+  const b = document.createElement('button');
+  b.id = 'clearrun-btn'; b.type = 'button'; b.hidden = true; b.textContent = 'Clear saved run & reload';
+  $('nomods-btn').insertAdjacentElement('afterend', b);
+}
+if (!$('issue-btn') && $('copylog-btn')) {
+  const b = document.createElement('button');
+  b.id = 'issue-btn'; b.type = 'button'; b.textContent = 'Add issue to GitHub';
+  $('copylog-btn').insertAdjacentElement('afterend', b);
+}
+function crashBuildTag() {
+  const parts = [];
+  const pdata = typeof window !== 'undefined' && window.__isaacPortableData;
+  if (pdata && pdata.base) parts.push(String(pdata.base));
+  const wasmV = versionOf('boot.wasm');
+  if (wasmV) parts.push(`wasm:${wasmV}`);
+  const cat = params.get('catalogue') || (typeof window !== 'undefined' && window.isaacModCatalogue) || '';
+  const cm = /@([0-9a-f]{7,40})/i.exec(String(cat));
+  if (cm) parts.push(`mods@${cm[1].slice(0, 7)}`);
+  return parts.join(', ');
+}
+function currentCrashIssue() {
+  if (typeof buildCrashIssueUrl !== 'function') return null;
+  const err = lastError || {
+    title: $('error-title') ? $('error-title').textContent : 'Crash',
+    text: $('error-text') ? $('error-text').textContent : '',
+  };
+  let enabledMods = Array.isArray(lastEnabledMods) ? lastEnabledMods : null;
+  if (!enabledMods && window.isaacGuest) {
+    try {
+      const gm = readGameMods(window.isaacGuest);
+      if (gm) enabledMods = gm.filter((x) => x.enabled && x.dir).map((x) => ({ id: x.dir, name: x.dir }));
+    } catch { /* guest not available */ }
+  }
+  const isTouch = coarsePointer || !!(document.documentElement && document.documentElement.classList && document.documentElement.classList.contains('isaac-touch'));
+  const vw = typeof innerWidth === 'number' ? innerWidth : 0;
+  const vh = typeof innerHeight === 'number' ? innerHeight : 0;
+  return buildCrashIssueUrl({
+    errorTitle: err.title,
+    errorText: err.text,
+    logs: Array.isArray(window.isaacLog) ? window.isaacLog : [],
+    pageUrl: location.protocol === 'about:' ? document.baseURI : location.href,
+    build: crashBuildTag(),
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    device: isTouch ? 'mobile' : 'desktop',
+    viewport: vw && vh ? `${vw}x${vh}` : '',
+    deviceMemory: typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined,
+    cores: typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : undefined,
+    gpu: gpuRenderer,
+    frame: window.isaacFrame || 0,
+    mods: enabledMods || [],
+  });
+}
+window.isaacCrashIssueUrl = currentCrashIssue;
+if ($('issue-btn')) {
+  $('issue-btn').addEventListener('click', () => {
+    const built = currentCrashIssue();
+    if (!built) return;
+    if (built.truncated && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText((window.isaacLog || []).join('\n')).catch(() => {});
+    }
+    if (typeof window.open === 'function') window.open(built.url, '_blank', 'noopener,noreferrer');
+  });
 }
 $('nomods-btn').addEventListener('click', async () => {
   $('nomods-btn').disabled = true;
@@ -683,7 +1121,11 @@ $('nomods-btn').addEventListener('click', async () => {
   u.searchParams.delete('mods');
   location.replace(u.href);
 });
-$('dismiss-btn').addEventListener('click', () => { $('error').hidden = true; });
+$('clearrun-btn').addEventListener('click', async () => {
+  $('clearrun-btn').disabled = true;
+  try { await clearSavedRuns(); } catch (e) { console.warn('[saves] could not clear saved run:', e.message); }
+  location.reload();
+});
 window.addEventListener('error', (ev) => showError('A script error', ev.message));
 window.addEventListener('unhandledrejection', (ev) => showError('The pipeline failed', String(ev.reason && ev.reason.message || ev.reason)));
 
@@ -719,19 +1161,50 @@ const readMenuId = () => {
     return mgr ? (G.u32(mgr + MENU_SCREEN_OFF) | 0) : -1;
   } catch (e) { return -1; }
 };
+// MenuManager's pending menu-transition queue std::vector<int> sits at [mgr+0x00..+0x04).
+// Detecting ONLINE_SCREEN (19) here intercepts the click BEFORE OnlineMenu paints a
+// single frame, guaranteeing 0 frames of "FAILED TO CONNECT TO STEAM" (R37 #28).
+const pendingMenuContains = (id) => {
+  const G = window.isaacGuest;
+  if (!G) return false;
+  try {
+    const mgr = G.u32(MENU_MGR_PTR);
+    if (!mgr) return false;
+    const begin = G.u32(mgr), end = G.u32(mgr + 4);
+    if (begin < 0x10000 || end < begin || (end - begin) > 64 || ((end - begin) & 3) !== 0) return false;
+    for (let p = begin; p < end; p += 4) {
+      if ((G.u32(p) | 0) === id) return true;
+    }
+  } catch { /* guest memory not ready */ }
+  return false;
+};
 // four bytes every 200 ms: the credit appears within a frame or two of the
 // paper and is gone the moment a run starts
 // The menu camera's position: the tag waits for the MODS screen to stop sliding in.
-const menuView = () => { const G = window.isaacGuest; try { const mgr = G && G.u32(MENU_MGR_PTR); return mgr ? `${G.u32(mgr + 0x44)}:${G.u32(mgr + 0x48)}` : ''; } catch { return ''; } };
+let lastVx = -1, lastVy = -1, lastVstr = '';
+const menuView = () => {
+  const G = window.isaacGuest;
+  try {
+    const mgr = G && G.u32(MENU_MGR_PTR);
+    if (!mgr) return '';
+    const x = G.u32(mgr + 0x44), y = G.u32(mgr + 0x48);
+    if (x !== lastVx || y !== lastVy) { lastVx = x; lastVy = y; lastVstr = `${x}:${y}`; }
+    return lastVstr;
+  } catch { return ''; }
+};
 let lastView = '', stillPolls = 0;
 const watchScreen = () => setInterval(() => {
   // still for two polls running: a pan can hold one position across a single poll
   const screen = readMenuId(), view = menuView();
   stillPolls = view === lastView ? stillPolls + 1 : 0;
   const still = stillPolls >= 2;
+  lastStill = still;
   lastView = view;
   editMenu.setScreen(screen);
   modsTag.setShown(screen === MODS_SCREEN && still && !modsMenu.isOpen() && gameReady && modsBrowsable());
+  syncOnlineMenu();
+  syncCoopRunState(false);
+  refreshPageTags(screen, still);
   tendConsoleRow();
   if (screen === MODS_SCREEN && gameReady) syncGameMods();
 }, 200);
@@ -778,16 +1251,19 @@ async function syncGameMods() {
   gameModsOn = on;
   const enabled = new Set(on.split('/'));
   gameModsBusy = true;
+  let db = null;
   try {
-    const db = await openModDb();
+    db = await openModDb();
     if (!db) return;
     for (const mod of await listMods(db)) {
       if (mod.enabled !== false || !enabled.has(String(mod.id).toLowerCase())) continue;
       await setModEnabled(db, mod.id, true);
       console.log(`[mods] ${mod.id} turned back on in the game's list`);
     }
-    db.close();
-  } catch (e) { console.warn(`[mods] the game's list could not be read back: ${e.message}`); } finally { gameModsBusy = false; }
+  } catch (e) { console.warn(`[mods] the game's list could not be read back: ${e.message}`); } finally {
+    if (db) try { db.close(); } catch { /* gone */ }
+    gameModsBusy = false;
+  }
 }
 
 function updateStreaming() {
@@ -834,7 +1310,7 @@ function readReadyState() {
 
 function readTouchState() {
   const ready = gameReady && !errorShown && !window.isaacDone;
-  const paper = modsMenu.isOpen() ? 'mods' : editMenu.isOpen() ? 'edit-file' : null;
+  const paper = coopGuestActive() ? 'coop-guest' : modsMenu.isOpen() ? 'mods' : editMenu.isOpen() ? 'edit-file' : coopOpen() ? 'coop' : null;
   const native = ready && !paper ? readReadyState() : null;
   const running = !!(native && native.run);
   let paused = false, twins = false, better = false, transit = false, cinematic = false;
@@ -876,7 +1352,7 @@ function readTouchState() {
   // a cutscene playing (readReadyState's shell+8 == 3 with one loaded): a tap skips it
   const cutscene = !!(native && !native.run && typeof native.key === 'string' && native.key.startsWith('cutscene:'));
   return { ready, running, transit, cinematic, cutscene, paused, menu: paper || readMenuId(), twins, better,
-    frame: window.isaacFrame || 0, blocked: !ready || $('saves').open };
+    frame: window.isaacFrame || 0, blocked: !ready || $('saves').open || coopGuestActive() };
 }
 let readyCandidate = null;
 function checkReady() {
@@ -894,6 +1370,8 @@ function checkReady() {
   readyCandidate.gameFrame = state.gameFrame;
   if (f < readyCandidate.frame + 2) return;
   gameReady = true;
+  syncAmbient();
+  if (coopMenu && typeof coopMenu.preload === 'function') coopMenu.preload().catch(() => {});
   try { localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
   readyCandidate = null;
   renderProgress();
@@ -912,12 +1390,49 @@ function checkReady() {
 // menu opens over the game with the game's own art, font and sounds
 // (menu_overlay.mjs). Export and import work the saves store for that file's
 // persistentgamedata / gamestate; Delete hands the flow back to the engine.
-const slotPattern = (slot) => new RegExp(`(^|/)(rep_)?(persistentgamedata|gamestate)${slot + 1}\\.dat$`, 'i');
-const renumber = (name, slot) => name.replace(/(persistentgamedata|gamestate)\d(\.dat)$/i, (m, a, b) => `${a}${slot + 1}${b}`);
+const SAVE_SLOT_DIR = 'c:/isaac/documents/my games/binding of isaac repentance+/';
+const slotPattern = (slot) => new RegExp(`(^|/)(rep[+_])?(persistentgamedata|gamestate)${slot + 1}\\.dat$`, 'i');
+const renumber = (name, slot) => name.replace(/(^|\/)(?:rep[+_])?(persistentgamedata|gamestate)\d(\.dat)$/i, (m, p, a, b) => `${p}${a}${slot + 1}${b}`);
+function planSlotZipImport(entries, slot, existing) {
+  const metaEntry = entries.find((e) => e.name === 'isaac-saves.json');
+  const meta = metaEntry ? JSON.parse(new TextDecoder().decode(metaEntry.bytes)) : null;
+  const byName = new Map(((meta && meta.files) || []).map((f) => [f.name, f]));
+  const zipSaveRe = /(^|\/)(rep[+_])?(persistentgamedata|gamestate)(\d)\.dat$/i;
+  const items = [];
+  const external = new Map();
+  for (const e of entries) {
+    const norm = String(e.name || '').replace(/\\/g, '/');
+    if (norm === 'isaac-saves.json' || /(^|\/)save_backups\//i.test(norm)) continue;
+    const m = zipSaveRe.exec(norm);
+    if (!m) continue;
+    const f = byName.get(e.name) || byName.get(norm);
+    if (f) {
+      // whatever file number the export carried, it lands in THIS file's slot
+      items.push({ key: renumber(f.key || norm, slot), src: renumber(f.src || norm, slot), bytes: e.bytes });
+      continue;
+    }
+    // External ZIP (e.g. Steam Repentance/Rep+ Dead God archive without isaac-saves.json):
+    // map into the active slot's native Repentance+ save path, preferring rep+/unprefixed over rep_.
+    const kind = saveFileKind(e.bytes);
+    if (!kind) continue;
+    const prefix = (m[2] || '').toLowerCase();
+    const score = (prefix === 'rep_' ? 1 : 2) * 10 + (Number(m[4]) === slot + 1 ? 2 : Number(m[4]) === 1 ? 1 : 0);
+    const prev = external.get(kind);
+    if (!prev || score > prev.score) external.set(kind, { score, bytes: e.bytes });
+  }
+  for (const [kind, pick] of external) {
+    const hit = existing.find((it) => new RegExp(`(^|/)${kind}${slot + 1}\\.dat$`, 'i').test(entryName(it.key, it.src)));
+    items.push({ key: hit ? hit.key : `${SAVE_SLOT_DIR}${kind}${slot + 1}.dat`, src: hit ? hit.src : '', bytes: pick.bytes });
+  }
+  return items;
+}
 async function exportSlot(slot) {
   const db = await openStore();
   if (!db) throw new Error('NO SAVE STORE HERE');
-  const items = (await readAllSaves(db)).filter((it) => slotPattern(slot).test(entryName(it.key, it.src)));
+  let items;
+  try {
+    items = (await readAllSaves(db)).filter((it) => slotPattern(slot).test(entryName(it.key, it.src)));
+  } finally { try { db.close(); } catch { /* gone */ } }
   if (!items.length) throw new Error('NO SAVE IN THIS FILE');
   const meta = { format: 'isaac-recomp-saves/1', exported: new Date().toISOString(), slot: slot + 1,
     files: items.map((it) => ({ key: it.key, src: it.src, name: entryName(it.key, it.src) })) };
@@ -937,38 +1452,34 @@ async function importSlot(slot) {
   if (!file) throw new Error('NO FILE CHOSEN');
   const db = await openStore();
   if (!db) throw new Error('NO SAVE STORE HERE');
-  const existing = (await readAllSaves(db)).filter((it) => slotPattern(slot).test(entryName(it.key, it.src)));
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const items = [];
-  if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
-    const entries = await unzip(buf.buffer);
-    const metaEntry = entries.find((e) => e.name === 'isaac-saves.json');
-    const meta = metaEntry ? JSON.parse(new TextDecoder().decode(metaEntry.bytes)) : null;
-    const byName = new Map(((meta && meta.files) || []).map((f) => [f.name, f]));
-    for (const e of entries) {
-      if (e.name === 'isaac-saves.json' || !/(persistentgamedata|gamestate)\d\.dat$/i.test(e.name)) continue;
-      const f = byName.get(e.name);
-      // whatever file number the export carried, it lands in THIS file's slot
-      items.push({ key: renumber(f && f.key ? f.key : e.name, slot), src: renumber(f && f.src ? f.src : e.name, slot), bytes: e.bytes });
+  try {
+    const existing = (await readAllSaves(db)).filter((it) => slotPattern(slot).test(entryName(it.key, it.src)));
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const items = [];
+    if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
+      const entries = await unzip(buf.buffer);
+      items.push(...planSlotZipImport(entries, slot, existing));
+    } else {
+      // a bare .dat: this file's persistentgamedata (or gamestate), told by its first
+      // bytes. The picker has no accept list (an iPhone's would grey a .dat out), so
+      // whatever else is chosen stops here instead of being written over a save.
+      const kind = saveFileKind(buf);
+      if (!kind) throw new Error('NOT A SAVE FILE');
+      const hit = existing.find((it) => new RegExp(`(^|/)${kind}${slot + 1}\\.dat$`, 'i').test(entryName(it.key, it.src)));
+      items.push({ key: hit ? hit.key : `${SAVE_SLOT_DIR}${kind}${slot + 1}.dat`, src: hit ? hit.src : '', bytes: buf });
     }
-  } else {
-    // a bare .dat: this file's persistentgamedata (or gamestate), told by its first
-    // bytes. The picker has no accept list (an iPhone's would grey a .dat out), so
-    // whatever else is chosen stops here instead of being written over a save.
-    const kind = saveFileKind(buf);
-    if (!kind) throw new Error('NOT A SAVE FILE');
-    const hit = existing.find((it) => new RegExp(`${kind}${slot + 1}\\.dat$`, 'i').test(entryName(it.key, it.src)));
-    items.push({ key: hit ? hit.key : `c:/isaac/documents/my games/binding of isaac repentance+/${kind}${slot + 1}.dat`, src: hit ? hit.src : '', bytes: buf });
-  }
-  if (!items.length) throw new Error('NOTHING TO IMPORT');
-  await writeSaves(db, items, false);
+    if (!items.length) throw new Error('NOTHING TO IMPORT');
+    await writeSaves(db, items, false);
+  } finally { try { db.close(); } catch { /* gone */ } }
   setTimeout(() => location.reload(), 1500);               // the engine holds the old data: a reload applies the import
   return 'IMPORTED. RELOADING...';
 }
+// round 70: with no server the overlays read their own files out of the payload;
+// one shared reader lets menu_overlay.mjs share one decoded sheet/font pool
+const readPageAsset = portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null;
 const editMenu = createEditFileMenu({
   stage: $('stage'), canvas, assetsUrl: `${ROOT}/instance/page-assets`,
-  // round 70: with no server the overlay reads its own files out of the payload
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
   injectKey: (name, down) => { if (typeof window.isaacInjectKey === 'function') window.isaacInjectKey(name, down); },
   log: (line) => console.log(line),
@@ -979,6 +1490,7 @@ const editMenu = createEditFileMenu({
 window.isaacEditFile = (slot) => { editMenu.open(slot); };
 window.isaacEditFileDelete = -1;
 window.isaacKeyCapture = (ev, down) => {
+  if (coopMenu && coopMenu.isOpen()) return coopMenu.onKey(ev, down);
   if (modsMenu.isOpen()) return modsMenu.onKey(ev, down);
   // B on the game's MODS screen: the browser, as its paper says (the game has no B there)
   if (ev.code === 'KeyB' && readMenuId() === MODS_SCREEN && modsBrowsable()) {
@@ -1002,7 +1514,7 @@ window.isaacEditFileMenu = editMenu;                      // the drivers look at
 // or the query names; without one the MOD BROWSER row is not offered.
 const modsPaper = createPaperMenu({
   stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`,
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
   log: (line) => console.log(line),
 });
@@ -1011,7 +1523,7 @@ const modsPaper = createPaperMenu({
 // art keeps the paper above.
 const modBrowser = createModBrowser({
   stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`,
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
   log: (line) => console.log(line),
   touch: () => document.documentElement.classList.contains('isaac-touch'),
@@ -1061,15 +1573,295 @@ hooks.onModImport = () => { modsMenu.open(); };
 // The browser's place is the game's own MODS screen (16, MenuManager+0x40): a hint
 // paper like its PRESS TAB TO ENABLE MODS one, below it, opens it -- B, or a tap.
 const MODS_SCREEN = 16;
+const ONLINE_SCREEN = 19;
+// ---- Online Multiplayer inside the ONLINE tab (R38 #28; ZERO ESC pause button!) ----
+const virtualPads = typeof createVirtualPadRegistry === 'function' ? createVirtualPadRegistry({ minSlot: 1, maxSlots: 4 }) : null;
+if (virtualPads) window.isaacVirtualPads = virtualPads;
+let coopOverlayActive = false, lastCoopMode = -1, lastCoopInRun = false, lastCoopUnlockKey = '';
+let coopLaunchingRun = false, coopLaunchTimer = 0;
+const coopSpawnedInRun = new Set();
+const coopLobbyPeers = new Set();
+const coopPendingLaunchPicks = new Map(); // slot -> unlocked charId queued by PLAY NOW
+const coopPeerLastActive = new Map();
+function coopInRun() {
+  return !!(moduleRef && typeof moduleRef._isaac_coop_in_run === 'function' && moduleRef._isaac_coop_in_run());
+}
+function coopSlotActive(slot) {
+  return !!(moduleRef && typeof moduleRef._isaac_coop_slot_active === 'function' && moduleRef._isaac_coop_slot_active(slot));
+}
+function readCoopUnlockMask() {
+  if (moduleRef && typeof moduleRef._isaac_coop_char_unlocked === 'function' && typeof buildUnlockMask === 'function') {
+    return buildUnlockMask((id) => !!moduleRef._isaac_coop_char_unlocked(id));
+  }
+  return ALL_UNLOCKED_MASK || { lo: 0xffffffff, hi: 0xffffffff };
+}
+function queueCoopSpawn(slot, charId) {
+  if (!moduleRef || typeof moduleRef._isaac_coop_queue_spawn !== 'function') return false;
+  const cid = Math.max(0, Math.min(255, charId | 0));
+  if (cid > 0 && typeof isCharUnlocked === 'function' && !isCharUnlocked(readCoopUnlockMask(), cid)) {
+    console.log(`[coop] blocked spawn of locked character playerType=${cid} on slot=${slot}`);
+    return false;
+  }
+  const s = Math.max(1, Math.min(3, slot | 0));
+  moduleRef._isaac_coop_queue_spawn(cid, s);
+  coopSpawnedInRun.add(s);
+  console.log(`[coop] queued native player spawn slot=${s} playerType=${cid}`);
+  return true;
+}
+function launchCoopRun({ p1CharId = 0, difficulty = 0, picks = [] } = {}) {
+  const mask = readCoopUnlockMask();
+  const safeP1 = (typeof isCharUnlocked === 'function' && !isCharUnlocked(mask, p1CharId)) ? 0 : (p1CharId | 0);
+  coopPendingLaunchPicks.clear();
+  for (const p of picks) {
+    if (!p || p.slot < 1 || p.slot > 3) continue;
+    const cid = (typeof isCharUnlocked === 'function' && !isCharUnlocked(mask, p.charId)) ? 0 : (p.charId | 0);
+    coopPendingLaunchPicks.set(p.slot | 0, cid);
+  }
+  if (!moduleRef || typeof moduleRef._isaac_coop_start_run !== 'function') {
+    return false;
+  }
+  coopDismissedOnOnline = true;
+  coopLaunchingRun = true;
+  coopSpawnedInRun.clear();
+  if (coopLaunchTimer) clearTimeout(coopLaunchTimer);
+  coopLaunchTimer = setTimeout(() => {
+    coopLaunchingRun = false;
+    coopLaunchTimer = 0;
+    if (coopMenu && typeof coopMenu.finishExit === 'function') coopMenu.finishExit();
+    syncCoopStreamSource();
+  }, 3500);
+  moduleRef._isaac_coop_start_run(safeP1, difficulty ? 1 : 0);
+  console.log(`[coop] launching run directly from lobby: p1=${safeP1} difficulty=${difficulty ? 1 : 0}`);
+  syncCoopStreamSource();
+  return true;
+}
+function currentCoopMode() {
+  if (coopMenu && coopMenu.isOpen()) return 1;
+  return coopInRun() ? 2 : 0;
+}
+function syncCoopStreamSource() {
+  if (!coopHost || typeof coopHost.setOverlaySource !== 'function') return;
+  const covering = coopMenu && (typeof coopMenu.isCovering === 'function' ? coopMenu.isCovering() : coopMenu.isOpen());
+  const wantOverlay = !!(covering && coopHost.isHosting());
+  if (wantOverlay !== coopOverlayActive) {
+    coopOverlayActive = wantOverlay;
+    coopHost.setOverlaySource(wantOverlay ? coopMenu.element() : null);
+    if (wantOverlay && coopMenu) coopMenu.redraw();
+    syncCoopRunState(true);
+  }
+}
+function syncOnlineMenu() {
+  if (!coopMenu || !gameReady || errorShown || coopGuestActive()) return;
+  if (coopLaunchingRun) {
+    if (coopInRun()) {
+      coopLaunchingRun = false;
+      if (coopLaunchTimer) { clearTimeout(coopLaunchTimer); coopLaunchTimer = 0; }
+      if (typeof coopMenu.finishExit === 'function') coopMenu.finishExit();
+      syncCoopStreamSource();
+      syncCoopRunState(true);
+    }
+    return;
+  }
+  const screen = readMenuId();
+  const onOnline = screen === ONLINE_SCREEN || pendingMenuContains(ONLINE_SCREEN);
+  if (!onOnline) {
+    coopDismissedOnOnline = false;
+    if (typeof coopMenu.finishExit === 'function') coopMenu.finishExit();
+    if (coopMenu.isOpen()) coopMenu.close(null, false);
+  } else if (!coopDismissedOnOnline && !(typeof coopMenu.isCovering === 'function' ? coopMenu.isCovering() : coopMenu.isOpen())
+    && !modsMenu.isOpen() && !editMenu.isOpen() && !$('saves').open) {
+    coopMenu.open();
+  }
+  syncCoopStreamSource();
+}
+function syncCoopRunState(forceBroadcast = false) {
+  if (!coopHost || !coopHost.isHosting()) {
+    coopSpawnedInRun.clear();
+    coopLobbyPeers.clear();
+    coopPendingLaunchPicks.clear();
+    coopPeerLastActive.clear();
+    lastCoopInRun = false;
+    lastCoopMode = -1;
+    lastCoopUnlockKey = '';
+    return;
+  }
+  const inRun = coopInRun();
+  if (!inRun && lastCoopInRun) coopSpawnedInRun.clear();
+  lastCoopInRun = inRun;
+  const mode = currentCoopMode();
+  const mask = readCoopUnlockMask();
+  const unlockKey = `${mask.lo}:${mask.hi}`;
+  let changed = forceBroadcast || mode !== lastCoopMode || unlockKey !== lastCoopUnlockKey;
+  lastCoopMode = mode;
+  lastCoopUnlockKey = unlockKey;
+  const snap = coopHost.snapshot();
+  const peers = (snap && Array.isArray(snap.peers)) ? snap.peers : [];
+  const liveIds = new Set();
+  for (const p of peers) {
+    liveIds.add(p.id);
+    if (p.state !== 'connected') continue;
+    const slot = p.slot | 0;
+    if (mode === 1) coopLobbyPeers.add(p.id);
+    const active = inRun && coopSlotActive(slot) ? 1 : 0;
+    if (inRun && !active && !coopSpawnedInRun.has(slot)) {
+      const pick = coopMenu && typeof coopMenu.getSlotPick === 'function' ? coopMenu.getSlotPick(slot) : null;
+      if (coopPendingLaunchPicks.has(slot) || coopLobbyPeers.has(p.id) || (pick && (pick.hasPicked || pick.ready))) {
+        const chosen = coopPendingLaunchPicks.has(slot) ? coopPendingLaunchPicks.get(slot) : (pick ? pick.charId : 0);
+        const safeChar = (typeof isCharUnlocked === 'function' && !isCharUnlocked(mask, chosen)) ? 0 : chosen;
+        queueCoopSpawn(slot, safeChar);
+      }
+    }
+    if (coopPeerLastActive.get(p.id) !== active) {
+      coopPeerLastActive.set(p.id, active);
+      changed = true;
+    }
+  }
+  if (inRun) coopPendingLaunchPicks.clear();
+  for (const id of Array.from(coopPeerLastActive.keys())) {
+    if (!liveIds.has(id)) { coopPeerLastActive.delete(id); coopLobbyPeers.delete(id); }
+  }
+  if (changed && typeof coopHost.broadcastState === 'function') coopHost.broadcastState();
+}
+if (typeof createCoopHost === 'function') {
+  coopHost = createCoopHost({
+    canvas,
+    signalUrl: resolveSignalUrl(params),
+    getAudio: () => (moduleRef && moduleRef.isaacAudio) || null,
+    virtualPads,
+    onWakePads: () => { if (typeof window.isaacPadWake === 'function') window.isaacPadWake(); },
+    onPeerPad: (slot, pad) => {
+      if (coopMenu && coopMenu.isOpen() && typeof coopMenu.handlePeerPad === 'function') {
+        coopMenu.handlePeerPad(slot, pad);
+      }
+    },
+    onPeerPick: (slot, charId, pick) => {
+      if (coopMenu && typeof coopMenu.handlePeerPick === 'function') coopMenu.handlePeerPick(slot, charId, pick);
+      const wantSpawn = (pick && typeof pick === 'object') ? !!pick.spawn : !!(pick & 2);
+      if (wantSpawn && coopInRun() && !coopSlotActive(slot)) {
+        queueCoopSpawn(slot, charId);
+      }
+      syncCoopRunState(true);
+    },
+    getPeerState: (slot) => {
+      const mask = readCoopUnlockMask();
+      return {
+        mode: currentCoopMode(),
+        slotActive: (coopInRun() && coopSlotActive(slot)) ? 1 : 0,
+        hostCharId: coopMenu && typeof coopMenu.getSlotPick === 'function' ? coopMenu.getSlotPick(0).charId : 0,
+        unlockLo: mask.lo,
+        unlockHi: mask.hi,
+      };
+    },
+    log: (line) => console.log(line),
+  });
+  coopHost.onChange(() => { syncCoopStreamSource(); syncCoopRunState(false); });
+  window.isaacCoopHost = coopHost;
+  window.isaacVirtualPadRumble = (peerId, left, right) => { if (coopHost) coopHost.forwardRumble(peerId, left, right); };
+}
+if (coopHost && typeof createCoopMenu === 'function') {
+  coopMenu = createCoopMenu({
+    stage: $('stage'),
+    assetsUrl: `${ROOT}/instance/page-assets`,
+    readAsset: readPageAsset,
+    audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
+    coopHost,
+    getUnlockMask: readCoopUnlockMask,
+    onPlayNow: (args) => launchCoopRun(args),
+    touch: () => touchLayer(),
+    log: (line) => console.log(line),
+    onJoinCode: (code, signalOverride = null) => {
+      if (typeof startCoopGuest !== 'function') return;
+      if (coopHost) coopHost.stop();
+      if (activeCoopGuest) { try { activeCoopGuest.destroy(); } catch { /* gone */ } activeCoopGuest = null; }
+      if (coopMenu) coopMenu.close(null, false);
+      if (typeof window.isaacSetGuestPaused === 'function') window.isaacSetGuestPaused(true);
+      else window.isaacGuestPaused = true;
+      const amb = $('ambient');
+      if (amb) amb.hidden = true;
+      const A = moduleRef && moduleRef.isaacAudio;
+      if (A && A.master && A.master.gain) {
+        savedGuestAudioGain = A.master.gain.value;
+        A.master.gain.value = 0;
+      }
+      if (audioOutput) audioOutput.gain.value = 0;
+      activeCoopGuest = startCoopGuest({
+        code,
+        stage: $('stage'),
+        signalUrl: (signalOverride && /^wss?:\/\//i.test(signalOverride)) ? signalOverride : resolveSignalUrl(params),
+        touchPreferred: touchLayer(),
+        onExitSolo: () => {
+          activeCoopGuest = null;
+          if (window.isaacCoopGuest) window.isaacCoopGuest = null;
+          if (canvas) canvas.hidden = false;
+          const A2 = moduleRef && moduleRef.isaacAudio;
+          if (A2 && A2.master && A2.master.gain && savedGuestAudioGain !== null) {
+            A2.master.gain.value = savedGuestAudioGain;
+            savedGuestAudioGain = null;
+          }
+          if (audioOutput) audioOutput.gain.value = gameReady && !document.hidden ? 1 : 0;
+          if (typeof window.isaacSetGuestPaused === 'function') window.isaacSetGuestPaused(false);
+          else window.isaacGuestPaused = false;
+          syncAmbient();
+          if (canvas) canvas.focus();
+          if (coopMenu && !errorShown) {
+            coopDismissedOnOnline = false;
+            coopMenu.open();
+          }
+        },
+      });
+    },
+    onExitScreen: () => {
+      coopDismissedOnOnline = true;
+      syncCoopStreamSource();
+      const pulseEsc = () => {
+        if (typeof window.isaacInjectKey !== 'function') return;
+        window.isaacInjectKey('Escape', true);
+        setTimeout(() => { try { window.isaacInjectKey('Escape', false); } catch { /* gone */ } }, 60);
+      };
+      pulseEsc();
+      setTimeout(() => {
+        if (readMenuId() === ONLINE_SCREEN) pulseEsc();
+      }, 170);
+    },
+  });
+  window.isaacCoopMenu = coopMenu;
+}
 const coarsePointer = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 const modsTag = createMenuTag({
   stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`, id: 'mods-tag', at: [312, 150],
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
   // a pad that has been used reads X (its B is the game's back, its Y the game's on/off)
   lines: () => ['MOD BROWSER', coarsePointer || params.get('touch') === '1' ? 'TAP HERE' : padSeen ? 'PRESS X' : 'PRESS B'],
 });
 const modsBrowsable = () => !!(params.get('catalogue') || (typeof window !== 'undefined' && window.isaacModCatalogue));
 const openModBrowser = () => { modsTag.setShown(false); modsMenu.open('browse'); };
+
+// ---- mobile locked-stick tag (issue #29) ---------------------------------------------
+sticksTag = createMenuTag({
+  stage: $('stage'), assetsUrl: `${ROOT}/instance/page-assets`, id: 'sticks-tag', at: [334, 150],
+  audioContext: () => (moduleRef && moduleRef.isaacAudio && moduleRef.isaacAudio.ctx) || null,
+  readAsset: readPageAsset,
+  lines: () => (touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked()
+    ? ['LOCK STICKS: ON', 'TAP TO UNLOCK'] : ['LOCK STICKS: OFF', 'TAP TO LOCK']),
+});
+function toggleTouchSticksLocked() {
+  if (!touchControls || typeof touchControls.toggleSticksLocked !== 'function') return false;
+  const next = touchControls.toggleSticksLocked();
+  if (sticksTag && typeof sticksTag.play === 'function') sticksTag.play('select');
+  refreshPageTags();
+  return next;
+}
+function refreshPageTags(screen = readMenuId(), still = lastStill) {
+  if (!sticksTag || typeof sticksTagShown !== 'function') return;
+  const touchOn = !!(touchControls && typeof touchControls.isEnabled === 'function' && touchControls.isEnabled()) || touchLayer();
+  if (!touchOn) { sticksTag.setShown(false); return; }
+  const ts = readTouchState();
+  const modalOpen = modsMenu.isOpen() || editMenu.isOpen() || coopOpen() || $('saves').open;
+  sticksTag.setShown(sticksTagShown({
+    enabled: touchOn, ready: ts.ready, modalOpen,
+    running: ts.running, paused: ts.paused, screen, still,
+  }));
+}
 
 // ---- the game's debug console: a row of its OPTIONS list (rounds 124, 125) ----------------
 // The console is the game's own (the key left of 1, in a run) and the game keeps it off:
@@ -1109,20 +1901,24 @@ const CONSOLE_ROW_FRAMES = [
   { layer: 13, was: [128, 64, 112, 16, -54, 19, 1, 1, 16, 16], now: [0, 160, 96, 32, -38, 12, 1, 1, 16, 16] },   // the name
   { layer: 5, was: [235, 24, 18, 22, -69, 18, 1, 1, 16, 16], now: [235, 24, 18, 22, -57, 17, 1, 1, 16, 16] },     // the cursor
 ];
-const consoleUsable = !(coarsePointer || params.get('touch') === '1');
+// Issue #50: touch devices now ship a built-in keyboard (touch_keyboard.mjs),
+// so the native CONSOLE Options row is usable on desktop and touch alike.
+const consoleUsable = true;
 const consoleOn = () => !!(window.isaacOption && window.isaacOption.get('console'));
 async function storeConsoleOption(on) {
   const db = await openStore();
   if (!db) return 'no store';
-  const cur = await new Promise((resolve) => {
-    try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
-    catch { resolve(null); }
-  });
-  if (!cur || !cur.bytes) return 'no options yet';
-  const text = new TextDecoder().decode(cur.bytes), next = setIniOption(text, 'EnableDebugConsole', on ? 1 : 0);
-  if (next === text) return 'kept';
-  await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(next) }], false);
-  return 'written';
+  try {
+    const cur = await new Promise((resolve) => {
+      try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
+      catch { resolve(null); }
+    });
+    if (!cur || !cur.bytes) return 'no options yet';
+    const text = new TextDecoder().decode(cur.bytes), next = setIniOption(text, 'EnableDebugConsole', on ? 1 : 0);
+    if (next === text) return 'kept';
+    await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(next) }], false);
+    return 'written';
+  } finally { try { db.close(); } catch { /* gone */ } }
 }
 const guestFloats = (G, va, n) => { const u = new Uint32Array(n); for (let i = 0; i < n; i++) u[i] = G.u32(va + i * 4); return Array.from(new Float32Array(u.buffer)); };
 // The row's name, in the sprite the menu has loaded now. The table's address is remembered:
@@ -1185,16 +1981,25 @@ window.isaacConsoleRow = { state: () => rowState, on: consoleOn, tend: tendConso
 // pad is theirs (the game is shown a resting pad), its d-pad or left stick, A and
 // B become the arrows, Enter and Escape. On the MODS screen, X opens the browser
 // (the game's own Y there turns a mod on or off).
-window.isaacPadCaptured = () => modsMenu.isOpen() || editMenu.isOpen();
+window.isaacPadCaptured = () => modsMenu.isOpen() || editMenu.isOpen() || coopOpen() || coopGuestActive();
 const padKeys = typeof createPadKeys === 'function' ? createPadKeys() : null;
-let padSeen = false, padHadPaper = false;
+let padSeen = false, padHadPaper = false, padWasMods = false;
+if (typeof window.addEventListener === 'function') {
+  window.addEventListener('gamepadconnected', () => { padSeen = true; });
+}
 const PAD_CODES = { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', a: 'Enter', b: 'Escape' };
 setInterval(() => {
   const reader = window.isaacPadReader;
-  if (!padKeys || !reader || !gameReady || errorShown) return;
+  if (!padKeys || !reader || !gameReady || errorShown || coopGuestActive()) return;
+  const paper = window.isaacPadCaptured();
+  const onMods = !paper && readMenuId() === MODS_SCREEN && modsBrowsable();
+  if (!paper && !padHadPaper && !onMods) {
+    if (padWasMods) { padWasMods = false; padKeys.settle(null, 0); }
+    return;
+  }
+  padWasMods = onMods;
   const st = reader.state(0), now = performance.now();
   if (st) padSeen = true;
-  const paper = window.isaacPadCaptured();
   // a paper that just opened (A on a file, under a held A) starts from what is held
   if (paper !== padHadPaper) { padHadPaper = paper; padKeys.settle(st, now); return; }
   for (const k of padKeys.read(st, now)) {
@@ -1204,13 +2009,21 @@ setInterval(() => {
       const ev = { code, key: code, repeat: false, ctrlKey: false, metaKey: false, altKey: false, preventDefault() {} };
       window.isaacKeyCapture(ev, true);
       window.isaacKeyCapture(ev, false);
-    } else if (k === 'x' && readMenuId() === MODS_SCREEN && modsBrowsable()) openModBrowser();
+    } else if (k === 'x' && onMods) openModBrowser();
   }
 }, 50);
 // Touch: the page's own papers take their taps here, before the game's screens.
 // (gx, gy) is the tap in game pixels, (cx, cy) in client pixels: the browser
 // can cover the whole screen, so it takes the latter.
 function pageMenuTap(gx, gy, cx, cy) {
+  if (coopMenu && coopMenu.isOpen()) {
+    const at = coopMenu.hit(gx, gy);
+    if (!at) return false;
+    if (at.outside) { coopMenu.close('back', true); return true; }
+    if (at.zone) { coopMenu.tapZone(at.zone); return true; }
+    if (at.row !== undefined) coopMenu.tapRow(at.row);
+    return true;
+  }
   if (modsMenu.inBrowser()) return cx === undefined ? true : modsMenu.tapClient(cx, cy);
   if (modsMenu.isOpen()) {
     const at = modsMenu.hit(gx, gy);
@@ -1228,6 +2041,7 @@ function pageMenuTap(gx, gy, cx, cy) {
     return true;
   }
   if (readMenuId() === MODS_SCREEN && modsTag.hit(gx, gy)) { openModBrowser(); return true; }
+  if (sticksTag && sticksTag.hit(gx, gy)) { toggleTouchSticksLocked(); return true; }
   return false;
 }
 window.isaacModsMenu = modsMenu;                          // the drivers look at it too
@@ -1235,33 +2049,57 @@ window.isaacModsMenu = modsMenu;                          // the drivers look at
 // takes clicks and the wheel. (A touch layer, when there is one, routes its own.)
 const touchLayer = () => document.documentElement.classList.contains('isaac-touch');
 window.addEventListener('pointerdown', (ev) => {
-  if (ev.pointerType === 'touch' || ev.button !== 0 || touchLayer()) return;
+  if (coopGuestActive() || ev.pointerType === 'touch' || ev.button !== 0 || touchLayer()) return;
   if (modsMenu.inBrowser()) { modsMenu.tapClient(ev.clientX, ev.clientY); ev.preventDefault(); return; }
   const r = $('stage').getBoundingClientRect();
   if (!r.width) return;
   const gx = (ev.clientX - r.left) / r.width * 480, gy = (ev.clientY - r.top) / r.height * 270;
+  if (coopMenu && coopMenu.isOpen()) {
+    const at = coopMenu.hit(gx, gy);
+    if (at && at.outside) { coopMenu.close('back', true); ev.preventDefault(); }
+    else if (at && at.zone) { coopMenu.tapZone(at.zone); ev.preventDefault(); }
+    else if (at && typeof at.row === 'number') { coopMenu.tapRow(at.row); ev.preventDefault(); }
+    return;
+  }
   // the EDIT FILE paper's rows answer a click
   if (editMenu.isOpen()) {
     const at = editMenu.hit(gx, gy);
     if (typeof at === 'number' && at >= 0) { editMenu.tapRow(at); ev.preventDefault(); }
     return;
   }
+  if (!modsMenu.isOpen() && sticksTag && sticksTag.hit(gx, gy)) { toggleTouchSticksLocked(); ev.preventDefault(); return; }
   if (modsMenu.isOpen() || readMenuId() !== MODS_SCREEN || !modsBrowsable()) return;
   if (modsTag.hit(gx, gy)) { openModBrowser(); ev.preventDefault(); }
 }, true);
+window.addEventListener('pointermove', (ev) => {
+  if (ev.pointerType === 'touch' || !coopOpen()) return;
+  const r = $('stage').getBoundingClientRect();
+  if (!r.width) return;
+  coopMenu.hover((ev.clientX - r.left) / r.width * 480, (ev.clientY - r.top) / r.height * 270);
+}, { passive: true });
 window.addEventListener('wheel', (ev) => { if (modsMenu.inBrowser()) { modsMenu.wheel(ev.deltaY, ev.clientX, ev.clientY); ev.preventDefault(); } }, { passive: false });
 
 // ---- chrome: fullscreen, fps, the live status --------------------------------------
-let finished = false;
-setInterval(() => {
-  if (mainStarted && !gameReady) { updateStreaming(); checkReady(); if (!gameReady) renderProgress(); }
-  const done = window.isaacDone;
-  if (done && !finished) {
-    finished = true;
-    $('fps').textContent = '';
-    if (done.error || done.mainRc !== 0) showError('The run ended with an error', done.error || `main returned ${done.mainRc}`);
-    else showError('The run ended', `main returned 0 after ${done.presented} frames (the frames= budget). Reload to play again.`, true);
+let finished = false, readyTimer = null;
+const stopReadyTimer = () => {
+  if (readyTimer != null) {
+    if (typeof clearInterval === 'function') clearInterval(readyTimer);
+    readyTimer = null;
   }
+};
+const handleDone = (done) => {
+  if (!done || finished) return;
+  finished = true;
+  stopReadyTimer();
+  $('fps').textContent = '';
+  if (done.error || done.mainRc !== 0) showError('The run ended with an error', done.error || `main returned ${done.mainRc}`);
+  else showError('The run ended', `main returned 0 after ${done.presented} frames (the frames= budget). Reload to play again.`, true);
+};
+hooks.onDone = handleDone;
+readyTimer = setInterval(() => {
+  if (mainStarted && !gameReady) { updateStreaming(); checkReady(); if (!gameReady) renderProgress(); }
+  if (window.isaacDone) handleDone(window.isaacDone);
+  if (gameReady) stopReadyTimer();
 }, 500);
 
 // ---- the options the game opens with -------------------------------------------------
@@ -1295,19 +2133,21 @@ async function seedDefaultOptions() {
   let db = null;
   try { db = await openStore(); } catch { return 'no store'; }
   if (!db) return 'no store';
-  const have = await new Promise((resolve) => {
-    try {
-      const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).getKey(OPTIONS_KEY);
-      req.onsuccess = () => resolve(req.result !== undefined);
-      req.onerror = () => resolve(true);          // unsure: leave it alone
-    } catch { resolve(true); }
-  });
-  if (have) return 'kept';
-  // A phone plays with the mobile item bar on the room's bottom wall, where the
-  // boss's health bar would sit: as on the mobile Rebirth, the boss bar goes on top.
-  const bytes = new TextEncoder().encode(coarsePointer ? DEFAULT_OPTIONS.replace('BossHpOnBottom=1', 'BossHpOnBottom=0') : DEFAULT_OPTIONS);
-  try { await writeSaves(db, [{ key: OPTIONS_KEY, src: null, bytes }], false); } catch { return 'write failed'; }
-  return 'written';
+  try {
+    const have = await new Promise((resolve) => {
+      try {
+        const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).getKey(OPTIONS_KEY);
+        req.onsuccess = () => resolve(req.result !== undefined);
+        req.onerror = () => resolve(true);          // unsure: leave it alone
+      } catch { resolve(true); }
+    });
+    if (have) return 'kept';
+    // A phone plays with the mobile item bar on the room's bottom wall, where the
+    // boss's health bar would sit: as on the mobile Rebirth, the boss bar goes on top.
+    const bytes = new TextEncoder().encode(coarsePointer ? DEFAULT_OPTIONS.replace('BossHpOnBottom=1', 'BossHpOnBottom=0') : DEFAULT_OPTIONS);
+    try { await writeSaves(db, [{ key: OPTIONS_KEY, src: null, bytes }], false); } catch { return 'write failed'; }
+    return 'written';
+  } finally { try { db.close(); } catch { /* gone */ } }
 }
 
 // Round 82: installing a mod turns EnableMods on, once. A page that visited
@@ -1342,21 +2182,23 @@ async function enableModsInOptions() {
   let db = null;
   try { db = await openStore(); } catch { return 'no store'; }
   if (!db) return 'no store';
-  const cur = await new Promise((resolve) => {
-    try {
-      const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => resolve(null);
-    } catch { resolve(null); }
-  });
-  if (!cur || !cur.bytes) return 'no options yet';       // seedDefaultOptions writes EnableMods=1
-  const text = new TextDecoder().decode(cur.bytes);
-  if (!/^EnableMods=0\s*$/m.test(text)) return 'already on';
-  const next = text.replace(/^EnableMods=0[ \t]*$/m, 'EnableMods=1');
-  try { await writeSaves(db, [{ key: OPTIONS_KEY, src: null, bytes: new TextEncoder().encode(next) }], false); }
-  catch { return 'write failed'; }
-  console.log('[mods] EnableMods was off in this browser\'s options; a mod was installed, so it is on now');
-  return 'turned on';
+  try {
+    const cur = await new Promise((resolve) => {
+      try {
+        const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch { resolve(null); }
+    });
+    if (!cur || !cur.bytes) return 'no options yet';       // seedDefaultOptions writes EnableMods=1
+    const text = new TextDecoder().decode(cur.bytes);
+    if (!/^EnableMods=0\s*$/m.test(text)) return 'already on';
+    const next = text.replace(/^EnableMods=0[ \t]*$/m, 'EnableMods=1');
+    try { await writeSaves(db, [{ key: OPTIONS_KEY, src: null, bytes: new TextEncoder().encode(next) }], false); }
+    catch { return 'write failed'; }
+    console.log('[mods] EnableMods was off in this browser\'s options; a mod was installed, so it is on now');
+    return 'turned on';
+  } finally { try { db.close(); } catch { /* gone */ } }
 }
 
 // ---- the saves menu ------------------------------------------------------------------
@@ -1370,7 +2212,11 @@ function openStore() {
       const db = req.result;
       if (!db.objectStoreNames.contains(SAVE_STORE)) db.createObjectStore(SAVE_STORE);
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => { try { db.close(); } catch { /* gone */ } };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
   return new Promise((resolve, reject) => {
@@ -1387,7 +2233,13 @@ function readAllSaves(db) {
   return new Promise((resolve, reject) => {
     const out = [];
     const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).openCursor();
-    req.onsuccess = () => { const c = req.result; if (!c) { resolve(out); return; } out.push({ key: String(c.key), src: c.value.src || '', bytes: c.value.bytes }); c.continue(); };
+    req.onsuccess = () => {
+      const c = req.result;
+      if (!c) { resolve(out); return; }
+      const key = String(c.key);
+      if (!key.startsWith('__backup__:')) out.push({ key, src: (c.value && c.value.src) || '', bytes: c.value && c.value.bytes });
+      c.continue();
+    };
     req.onerror = () => reject(req.error);
   });
 }
@@ -1418,8 +2270,9 @@ canvas.closest('main').appendChild(savesDialog);
 async function refreshSaves() {
   const list = $('saves-list');
   list.innerHTML = '';
+  let db = null;
   try {
-    const db = await openStore();
+    db = await openStore();
     const items = db ? await readAllSaves(db) : [];
     if (!items.length) list.innerHTML = '<tr><td class="note">nothing saved yet</td></tr>';
     for (const it of items) {
@@ -1430,6 +2283,7 @@ async function refreshSaves() {
     }
     return items;
   } catch (e) { list.innerHTML = `<tr><td class="note">save store unavailable: ${e.message}</td></tr>`; return []; }
+  finally { if (db) try { db.close(); } catch { /* gone */ } }
 }
 $('saves-btn').addEventListener('click', async () => { $('saves-status').textContent = PERSIST ? '' : 'persist=0: the store is off for this load'; await refreshSaves(); savesDialog.showModal(); });
 $('saves-close').addEventListener('click', () => savesDialog.close());
@@ -1450,6 +2304,9 @@ $('export-json').addEventListener('click', async () => {
 });
 $('import-btn').addEventListener('click', () => $('import-file').click());
 $('import-file').addEventListener('change', async (ev) => {
+  // EDIT FILE > IMPORT FILE shares #import-file while the ?saves=1 dialog is closed;
+  // do not double-import raw ZIP entries when importSlot() owns the chooser.
+  if (!savesDialog.open) return;
   const file = ev.target.files && ev.target.files[0];
   if (!file) return;
   try {
@@ -1472,7 +2329,7 @@ $('import-file').addEventListener('change', async (ev) => {
     }
     const db = await openStore();
     if (!db) throw new Error('no IndexedDB here');
-    await writeSaves(db, items, false);
+    try { await writeSaves(db, items, false); } finally { try { db.close(); } catch { /* gone */ } }
     await refreshSaves();
     $('saves-status').textContent = `${items.length} file(s) imported; they are seeded before main at the next boot`;
     $('saves-reload').hidden = false;
@@ -1485,7 +2342,10 @@ $('reset-saves').addEventListener('click', async () => {
   if (!window.confirm('Delete every saved file this browser keeps for the game?')) return;
   try {
     const db = await openStore();
-    if (db) await writeSaves(db, [], true);
+    if (db) { try { await writeSaves(db, [], true); } finally { try { db.close(); } catch { /* gone */ } } }
+    for (const slot of ['1', '2', '3']) {
+      try { localStorage.removeItem(`isaac-save-bak-${slot}`); } catch { /* no storage */ }
+    }
     await refreshSaves();
     $('saves-status').textContent = 'the store is empty; the game starts fresh at the next boot';
     $('saves-reload').hidden = false;
@@ -1494,18 +2354,45 @@ $('reset-saves').addEventListener('click', async () => {
 
 // Touch play reads the HUD, menus and rumble out of the engine (touch_game.mjs)
 // and draws the mobile item bar with the HUD's own art (page-assets/hud.json).
-const touchControls = createTouchControls({
+touchControls = createTouchControls({
   readState: readTouchState,
   emit: (name, down) => { if (window.isaacInjectKey) window.isaacInjectKey(name, down, 'touch'); },
+  emitKbd: (name, down) => { if (window.isaacInjectKey) window.isaacInjectKey(name, down, 'touch-kbd'); },
+  emitMouse: (gx, gy, btn, down) => { if (window.isaacInjectMouse) window.isaacInjectMouse(gx, gy, btn, down); },
   onGesture: () => { if (moduleRef) unlockAudio(moduleRef, false); },
   guest: () => window.isaacGuest || null,
   onMenuTap: pageMenuTap,
   onMenuSwipe: (cx, cy, key) => modsMenu.inBrowser() && modsMenu.swipeClient(cx, cy, key),
-  textEntry: () => modsMenu.isOpen() && modsMenu.browsing(),
+  textEntry: () => (modsMenu.isOpen() && modsMenu.browsing()) || coopOpen(),
+  onLockChange: () => refreshPageTags(),
+  onEnableChange: () => refreshPageTags(),
   assetsUrl: `${ROOT}/instance/page-assets`,
-  readAsset: portable ? (name) => portable.bytesFor(`page-assets/${name}`, 0, 0) : null,
+  readAsset: readPageAsset,
 });
-window.addEventListener('pagehide', (ev) => { if (!ev.persisted) touchControls.destroy(); });
+window.isaacTouchSticks = {
+  locked: () => !!(touchControls && typeof touchControls.isSticksLocked === 'function' && touchControls.isSticksLocked()),
+  setLocked: (on) => (touchControls && typeof touchControls.setSticksLocked === 'function' ? touchControls.setSticksLocked(on) : false),
+  toggle: () => toggleTouchSticksLocked(),
+  state: () => (touchControls && typeof touchControls.stickState === 'function' ? touchControls.stickState() : null),
+};
+window.isaacTouchKeyboard = {
+  open: () => (touchControls && typeof touchControls.openKeyboard === 'function' ? touchControls.openKeyboard() : false),
+  close: () => (touchControls && typeof touchControls.closeKeyboard === 'function' ? touchControls.closeKeyboard() : false),
+  toggle: () => (touchControls && typeof touchControls.toggleKeyboard === 'function' ? touchControls.toggleKeyboard() : false),
+  isOpen: () => !!(touchControls && typeof touchControls.isKeyboardOpen === 'function' && touchControls.isKeyboardOpen()),
+  isMouseMode: () => !!(touchControls && typeof touchControls.isMouseMode === 'function' && touchControls.isMouseMode()),
+  setMouseMode: (on) => (touchControls && typeof touchControls.setMouseMode === 'function' ? touchControls.setMouseMode(on) : false),
+  getMouseButton: () => (touchControls && typeof touchControls.getMouseButton === 'function' ? touchControls.getMouseButton() : 0),
+  setMouseButton: (btn) => (touchControls && typeof touchControls.setMouseButton === 'function' ? touchControls.setMouseButton(btn) : 0),
+  state: () => (touchControls && typeof touchControls.keyboardState === 'function' ? touchControls.keyboardState() : null),
+};
+window.addEventListener('pagehide', (ev) => {
+  if (!ev.persisted) {
+    touchControls.destroy();
+    if (coopHost) coopHost.stop();
+    if (activeCoopGuest) { try { activeCoopGuest.destroy(); } catch { /* gone */ } activeCoopGuest = null; }
+  }
+});
 
 // ---- another tab in front: the run waits on its pause paper -----------------------------
 // A hidden tab keeps the game on a slow tick (the yield's timer), so a run left
@@ -1528,8 +2415,8 @@ function pauseHiddenRun() {
   return true;
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) pauseHiddenRun();
-  if (audioOutput) audioOutput.gain.value = document.hidden || !gameReady ? 0 : 1;
+  if (document.hidden && !coopGuestActive()) pauseHiddenRun();
+  if (audioOutput) audioOutput.gain.value = document.hidden || !gameReady || coopGuestActive() ? 0 : 1;
 });
 
 // ---- a first visit starts at the title, not at two confirm screens (round 73).
@@ -1556,15 +2443,17 @@ try {
   if (coarsePointer && !(() => { try { return localStorage.getItem('isaac-touch-bossbar-once') === '1'; } catch { return true; } })()) {
     const db = await openStore();
     if (db) {
-      const cur = await new Promise((resolve) => {
-        try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
-        catch { resolve(null); }
-      });
-      const text = cur && cur.bytes ? new TextDecoder().decode(cur.bytes) : '';
-      if (/^BossHpOnBottom=1[ \t]*$/m.test(text)) {
-        await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(text.replace(/^BossHpOnBottom=1[ \t]*$/m, 'BossHpOnBottom=0')) }], false);
-        console.log('[isaac] touch: the boss health bar moves to the top, clear of the item bar');
-      }
+      try {
+        const cur = await new Promise((resolve) => {
+          try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
+          catch { resolve(null); }
+        });
+        const text = cur && cur.bytes ? new TextDecoder().decode(cur.bytes) : '';
+        if (/^BossHpOnBottom=1[ \t]*$/m.test(text)) {
+          await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(text.replace(/^BossHpOnBottom=1[ \t]*$/m, 'BossHpOnBottom=0')) }], false);
+          console.log('[isaac] touch: the boss health bar moves to the top, clear of the item bar');
+        }
+      } finally { try { db.close(); } catch { /* gone */ } }
     }
     try { localStorage.setItem('isaac-touch-bossbar-once', '1'); } catch { /* no storage */ }
   }
@@ -1583,19 +2472,32 @@ try {
   if (!(() => { try { return localStorage.getItem('isaac-vsync-once') === '1'; } catch { return true; } })()) {
     const db = await openStore();
     if (db) {
-      const cur = await new Promise((resolve) => {
-        try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
-        catch { resolve(null); }
-      });
-      const text = cur && cur.bytes ? new TextDecoder().decode(cur.bytes) : '';
-      if (/^VSync=0[ \t]*$/m.test(text)) {
-        await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(text.replace(/^VSync=0[ \t]*$/m, 'VSync=1')) }], false);
-        console.log('[isaac] VSync on: the game paces on the browser\'s frames');
-      }
+      try {
+        const cur = await new Promise((resolve) => {
+          try { const req = db.transaction(SAVE_STORE, 'readonly').objectStore(SAVE_STORE).get(OPTIONS_KEY); req.onsuccess = () => resolve(req.result || null); req.onerror = () => resolve(null); }
+          catch { resolve(null); }
+        });
+        const text = cur && cur.bytes ? new TextDecoder().decode(cur.bytes) : '';
+        if (/^VSync=0[ \t]*$/m.test(text)) {
+          await writeSaves(db, [{ key: OPTIONS_KEY, src: cur.src || null, bytes: new TextEncoder().encode(text.replace(/^VSync=0[ \t]*$/m, 'VSync=1')) }], false);
+          console.log('[isaac] VSync on: the game paces on the browser\'s frames');
+        }
+      } finally { try { db.close(); } catch { /* gone */ } }
     }
     try { localStorage.setItem('isaac-vsync-once', '1'); } catch { /* no storage */ }
   }
 } catch (e) { console.warn('[isaac] could not turn VSync on:', e.message); }
+
+// Issue #42: arm BOOT_MARK only right before mods actually seed (inside boot_web.mjs
+// `seed mods`), never before Wasm/network boot — so an offline launch never leaves
+// a stale mark that blames mods on the next start.
+hooks.onModsSeeding = async () => {
+  try {
+    const on = await modsThatAreOn();
+    if (on.length) localStorage.setItem(BOOT_MARK, String(Date.now()));
+    else localStorage.removeItem(BOOT_MARK);
+  } catch { /* no storage */ }
+};
 
 // ---- mods: off on request, and a question after a boot that never arrived (round 101)
 try {
@@ -1607,8 +2509,9 @@ try {
     let unfinished = false;
     try { unfinished = !!localStorage.getItem(BOOT_MARK); } catch { /* no storage */ }
     if (on.length && unfinished && params.get('modsask') !== '0') await askAboutLastBoot(on);
-    // set for this boot; readiness (the first real picture) clears it
-    try { if (on.length) localStorage.setItem(BOOT_MARK, String(Date.now())); else localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
+    // Clear any stale mark before Wasm/network boot; hooks.onModsSeeding arms it
+    // once Wasm & core assets succeed and mods are actually seeded.
+    try { localStorage.removeItem(BOOT_MARK); } catch { /* no storage */ }
   }
 } catch (e) { console.warn('[isaac] could not check the last boot:', e.message); }
 
@@ -1616,3 +2519,4 @@ try {
 setStatus('loading');
 stages.module.received = 0;
 import('./boot_web.mjs').catch((e) => showError('The pipeline failed', e.message));
+})();

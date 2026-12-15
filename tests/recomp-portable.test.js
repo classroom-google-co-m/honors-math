@@ -73,6 +73,8 @@ function deferredFetch() {
 function deferredPortable(data, search = '', options = {}) {
   const network = deferredFetch();
   const window = { __isaacPortableData: data };
+  if ('WebAssembly' in options) window.WebAssembly = options.WebAssembly;
+  if ('navigator' in options) window.navigator = options.navigator;
   new Function('window', 'fetch', 'location', 'setTimeout', 'clearTimeout', 'DecompressionStream', providerSource)(
     window, network.fetch, { href: 'https://game.test/index.html' + search, search },
     options.setTimeout || (() => 0), options.clearTimeout || (() => {}), options.DecompressionStream || DecompressionStream,
@@ -235,6 +237,10 @@ test('portable CDN readiness and engine reads do not wait for unrelated archive 
       await turn();
       assert.equal(ready, true, 'only the range policy gates ready, with every archive unresolved');
       assert.equal(await h.provider.ready, false);
+      assert.equal(h.requests.filter((r) => !r.range && fileName(r).startsWith('b')).length, 0,
+        'archive prefetch waits for startPrefetch() instead of racing Wasm instantiation');
+      assert.equal(h.provider.startPrefetch(), true);
+      await turn();
       const bodies = stored.map((_, i) => pending(h, `b${i}.bin`, null).stream());
       await turn();
       assert.equal(h.provider.loaded(), 0, 'headers are not completed chunks');
@@ -264,6 +270,7 @@ test('portable stored-window cache reads span windows, chunks and tails without 
   const { data, stored, raw } = windowData();
   const h = deferredPortable(data, '?noranges=1');
   await h.provider.ready;
+  h.provider.startPrefetch();
   await turn();
   for (let i = 0; i < stored.length; i++) pending(h, `b${i}.bin`, null).reply(stored[i]);
   await turn();
@@ -643,6 +650,9 @@ test('portable prefetch bounds lookahead, releases consumed slots and expires st
   await h.provider.ready;
   await turn();
   const background = () => h.requests.filter((r) => !r.range && fileName(r).startsWith('b'));
+  assert.equal(background().length, 0, 'archive prefetch waits for startPrefetch()');
+  assert.equal(h.provider.startPrefetch(), true);
+  await turn();
   assert.equal(background().length, 6, 'six archive bodies at most begin together');
   for (let i = 0; i < 6; i++) pending(h, `b${i}.bin`, null).reply(Buffer.alloc(PIECE, i + 1));
   await turn();
@@ -677,6 +687,7 @@ test('portable byte-budget eviction protects unconsumed engine chunks from archi
   data.files['resources/packed/archive.a'].size = 8 * size;
   const h = deferredPortable(data, '?noranges=1');
   await h.provider.ready;
+  h.provider.startPrefetch();
   for (let i = 0; i < 4; i++) pending(h, `a${i}.bin`, null).reply(engine);
   while (h.provider.cache().n < 4 && !t.signal.aborted) await turn();
   assert.equal(h.provider.cache().n, 4);
@@ -773,6 +784,8 @@ test('portable parallel probes keep every failure and report the first chunk det
   assert.equal(h.provider.ranges(), false, 'later successful pairs cannot re-enable ranges');
   assert.match(h.provider.rangesWhy(), /^chunk 0:/, 'failure selection follows chunk order, not completion order');
   assert.equal(h.provider.urlFor('resources/packed/archive.a', 41, 17), null);
+  assert.equal(h.provider.startPrefetch(), true);
+  await turn();
   const read = h.provider.bytesFor('resources/packed/archive.a', PIECE - 7, 19);
   for (let i = 0; i < 4; i++) pending(h, `b${i}.bin`, null).reply(archives[i]);
   assert.equal(await h.provider.ready, false);
@@ -800,8 +813,10 @@ test('portable range guards preserve whole-chunk delivery', { timeout: 5000 }, a
         assert.equal(h.requests.filter((r) => r.range).length, 0, 'known untrusted and opted-out origins are not probed');
       }
       await turn();
-      pending(h, 'b0.bin', null).reply(bytes);
       assert.equal(await h.provider.ready, false);
+      assert.equal(h.provider.startPrefetch(), true);
+      await turn();
+      pending(h, 'b0.bin', null).reply(bytes);
       assert.equal(h.provider.urlFor('resources/packed/archive.a', 13, 71), null);
       assert.deepEqual(Buffer.from(await h.provider.bytesFor('resources/packed/archive.a', 13, 71)), bytes.subarray(13, 84));
       assert.equal(h.requests.filter((r) => !r.range).length, 1);
@@ -1490,4 +1505,226 @@ print(json.dumps(out))
   assert.match(result.refusals['old modules'], /play\.mjs predates round 126/);
   assert.match(result.refusals.offline, /an offline page \(the payload is inline\)/);
   assert.match(result.refusals['no data'], /carries no portable data/);
+});
+
+test('portable R34 Option A: packed trails expand losslessly, slim manifest keeps top files, and minify_assets preserves hooks', (t) => {
+  if (!python) { t.skip('no python 3 on PATH'); return; }
+  const rawTrail = [
+    ['resources/packed/afterbirthp.a', 0, WIN],
+    ['resources/packed/afterbirthp.a', 3 * WIN, WIN],
+    ['resources/packed/afterbirth.a', 12345, 65536],
+  ];
+  const rawRunTrail = [
+    ['resources/packed/afterbirthp.a', 5 * WIN, WIN],
+    ['resources/packed/music.a', 0, WIN],
+  ];
+  const packed = JSON.parse(runPy(String.raw`
+import sys, json
+sys.path.insert(0, "scripts/recomp/assets")
+import portable as P
+raw_t = [["resources/packed/afterbirthp.a", 0, P.WINDOW], ["resources/packed/afterbirthp.a", 3 * P.WINDOW, P.WINDOW], ["resources/packed/afterbirth.a", 12345, 65536]]
+raw_r = [["resources/packed/afterbirthp.a", 5 * P.WINDOW, P.WINDOW], ["resources/packed/music.a", 0, P.WINDOW]]
+slim = P.slim_manifest({
+  "format": "isaac-recomp-dist/1",
+  "files": [
+    {"path": "boot.wasm", "size": 1234, "sha256": "0123456789abcdef9999", "encodings": {"gz": 500}},
+    {"path": "isaac.segs.bin", "size": 567, "sha256": "fedcba98765432109999"},
+    {"path": "instance/resources/packed/music.a", "size": 9999, "sha256": "aaaaaaaaaaaaaaaaaaaa"},
+  ],
+})
+mods = {"play.mjs": "const base = new URL('.', document.baseURI); export function go() { return base; }"}
+scripts = {"recipe": P.RECIPE_JS, "provider": P.PROVIDER_JS, "loader": P.MODULE_LOADER_JS}
+min_m, min_s, min_c = P.minify_assets(mods, scripts, "/* c */ body { color: #ffffff; margin: 0px; }")
+print(json.dumps({
+  "trail": P.pack_trail(raw_t),
+  "runTrail": P.pack_trail(raw_r),
+  "slim": slim,
+  "hasBaseUri": "document.baseURI" in min_m["play.mjs"],
+  "hasRecipeFn": "function isaacRecipeDecode(" in min_s["recipe"],
+  "cssSmaller": len(min_c) < len("/* c */ body { color: #ffffff; margin: 0px; }"),
+  "providerSmaller": len(min_s["provider"]) < len(P.PROVIDER_JS),
+}))
+`));
+  assert.deepEqual(packed.trail.d, ['resources/packed/afterbirthp.a', 'resources/packed/afterbirth.a']);
+  assert.deepEqual(packed.trail.r, [[0, 0], [0, 3], [1, 12345, 65536]]);
+  assert.deepEqual(packed.slim, {
+    files: [
+      { path: 'boot.wasm', size: 1234, sha256: '0123456789abcdef' },
+      { path: 'isaac.segs.bin', size: 567, sha256: 'fedcba9876543210' },
+    ],
+  });
+  assert.equal(packed.hasBaseUri, true);
+  assert.equal(packed.hasRecipeFn, true);
+  assert.equal(packed.cssSmaller, true);
+  assert.equal(packed.providerSmaller, true);
+  // Verify PROVIDER_JS expands packed trail & runTrail in-place on window.__isaacPortableData
+  const data = chunkData(1, 1);
+  data.trail = packed.trail;
+  data.runTrail = packed.runTrail;
+  const h = deferredPortable(data);
+  assert.deepEqual(data.trail, rawTrail);
+  assert.deepEqual(data.runTrail, rawRunTrail);
+  assert.deepEqual(h.provider.trail, rawTrail);
+});
+
+test('portable R35 #35: provider downloads 0 bytes when WebAssembly JSPI is absent', { timeout: 5000 }, async () => {
+  const data = chunkData(4, 4);
+  const h = deferredPortable(data, '', { WebAssembly: {} });
+  await h.provider.ready;
+  await turn();
+  assert.equal(h.requests.length, 0, 'no Stream A or range-probe requests when JSPI is unsupported');
+  assert.deepEqual(h.provider.progress('boot'), { received: 0, total: 4 * PIECE });
+  assert.equal(h.provider.startPrefetch(), false);
+  await turn();
+  assert.equal(h.requests.length, 0, 'startPrefetch is also gated on JSPI');
+});
+
+test('portable R35 #33/#34: streamFor streams boot.wasm lazily without caching wasm-only chunks or double-copying', { timeout: 5000 }, async () => {
+  const chunkSize = 4096;
+  const key = Buffer.from(Array.from({ length: 256 }, (_, i) => (i * 19 + 3) & 255));
+  const wasmBytes = Buffer.alloc(3 * chunkSize + 2048);
+  for (let i = 0; i < wasmBytes.length; i++) wasmBytes[i] = (i * 37 + 11) & 255;
+  const segsBytes = Buffer.alloc(1024, 0x5a);
+  const smallBytes = Buffer.alloc(512, 0xa5);
+  const logical = Buffer.concat([wasmBytes, segsBytes, smallBytes]);
+  const rawChunks = [];
+  const storedChunks = [];
+  for (let i = 0; i < 4; i++) {
+    const slice = logical.subarray(i * chunkSize, Math.min(logical.length, (i + 1) * chunkSize));
+    const gz = gzipSync(slice);
+    rawChunks.push(slice);
+    storedChunks.push(scramble(gz, i * chunkSize, key));
+  }
+  const data = {
+    base: 'https://assets.test/release/c',
+    key: key.toString('base64'),
+    files: {
+      'boot.wasm': { s: 0, at: 0, size: wasmBytes.length },
+      'isaac.segs.bin': { s: 0, at: wasmBytes.length, size: segsBytes.length },
+      'boot-trail.json': { s: 0, at: wasmBytes.length + segsBytes.length, size: smallBytes.length },
+      'resources/packed/archive.a': { s: 1, at: 0, size: PIECE },
+    },
+    streams: [
+      { tag: 'a', size: chunkSize, gz: true, n: 4, bytes: logical.length,
+        z: '1111', stored: storedChunks.map((b) => b.length), v: ['a0', 'a1', 'a2', 'a3'] },
+      { tag: 'b', size: PIECE, gz: false, n: 1, bytes: PIECE, stored: [PIECE], v: ['b0'] },
+    ],
+  };
+  let inflates = 0;
+  const h = deferredPortable(data, '?noranges=1', {
+    DecompressionStream: class {
+      constructor(kind) { inflates++; return new DecompressionStream(kind); }
+    },
+  });
+  for (let i = 0; i < 4; i++) pending(h, `a${i}.bin`, null).reply(storedChunks[i]);
+  await h.provider.ready;
+  while (h.provider.cache().n < 1) await turn();
+  await turn();
+  // Only shared chunk a3 is inflated eagerly into cache; wasm-only a0..a2 stay compressed in deferred!
+  assert.equal(inflates, 1, 'only shared chunk a3 inflates eagerly; wasm-only a0..a2 stay compressed');
+  assert.equal(h.provider.cache().n, 1, 'a0..a2 are never pinned in the decoded cache');
+
+  const stream = h.provider.streamFor('boot.wasm');
+  assert.ok(stream && typeof stream.getReader === 'function', 'streamFor returns a ReadableStream');
+  const rd = stream.getReader();
+  const gotParts = [];
+  for (;;) {
+    const c = await rd.read();
+    if (c.done) break;
+    gotParts.push(Buffer.from(c.value));
+    assert.ok(c.value.length <= chunkSize, 'each streamed chunk stays <= single Stream A chunk size');
+  }
+  assert.equal(gotParts.length, 4, 'streamed 4 sequential pieces for boot.wasm');
+  assert.deepEqual(Buffer.concat(gotParts), wasmBytes, 'streamed boot.wasm matches exact original bytes');
+  assert.equal(inflates, 4, 'a0..a2 inflated lazily one by one during streamFor');
+  assert.equal(h.provider.cache().n, 1, 'a0..a2 remain uncached after streaming boot.wasm');
+  assert.equal(h.requests.filter((r) => fileName(r).startsWith('a')).length, 4, 'zero duplicate Stream A HTTP fetches');
+
+  // Shared a3 serves isaac.segs.bin directly from cache, then release() keeps small files and clears a3
+  assert.deepEqual(Buffer.from(await h.provider.bytesFor('isaac.segs.bin', 0, 0)), segsBytes);
+  const rel = h.provider.release();
+  assert.equal(rel.kept, 2, 'kept small files <= 1 MiB (isaac.segs.bin + boot-trail.json)');
+  assert.equal(h.provider.cache().n, 0, 'release() cleared a3 from cache');
+  assert.deepEqual(Buffer.from(await h.provider.bytesFor('boot-trail.json', 0, 0)), smallBytes);
+});
+
+test('portable R35 #33/#34: low-RAM / mobile caps cache to 64 MiB and prefetch lookahead to 2', { timeout: 5000 }, async () => {
+  const data = chunkData(1, 10);
+  const h = deferredPortable(data, '?noranges=1', {
+    navigator: { deviceMemory: 4, userAgent: 'Mozilla/5.0 (Linux; Android 10) Chrome/137.0.0.0 Mobile' },
+  });
+  await h.provider.ready;
+  assert.equal(h.provider.cache().maxMB, 64, 'mobile / 4 GB caps CACHE_MAX to 64 MiB');
+  assert.equal(h.requests.filter((r) => !r.range && fileName(r).startsWith('b')).length, 0);
+  assert.equal(h.provider.startPrefetch(), true);
+  assert.equal(h.provider.startPrefetch(), false, 'startPrefetch is idempotent');
+  await turn();
+  const background = () => h.requests.filter((r) => !r.range && fileName(r).startsWith('b'));
+  assert.equal(background().length, 2, 'low-RAM mobile limits concurrent Stream B prefetch to 2');
+  pending(h, 'b0.bin', null).reply(Buffer.alloc(PIECE, 1));
+  pending(h, 'b1.bin', null).reply(Buffer.alloc(PIECE, 2));
+  await turn();
+  assert.equal(background().length, 2, 'low-RAM mobile caps unread lookahead at AHEAD=2');
+});
+
+test('portable R36 #36: jsDelivr chunks fall back across mirrors to raw.githubusercontent.com and remember working mirror', { timeout: 5000 }, async () => {
+  const data = chunkData(5, 1);
+  data.base = 'https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@deadbeef/r36a';
+  data.streams[0].base = data.base;
+  data.streams[1].base = 'https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@deadbeef/r34b';
+  const a0Bytes = Buffer.alloc(PIECE, 0x31);
+  const a4Bytes = Buffer.alloc(PIECE, 0x35);
+  const h = deferredPortable(data);
+  await h.provider.ready;
+  // Simulate ChromeOS school proxy blocking cdn.jsdelivr.net + fastly/testingcf/gcore on a0.bin
+  const req0 = h.requests.find((r) => !r.settled && r.url.includes('cdn.jsdelivr.net') && fileName(r) === 'a0.bin');
+  assert.ok(req0, 'a0.bin starts on cdn.jsdelivr.net');
+  req0.fail(new TypeError('Failed to fetch'));
+  await turn();
+  for (const host of ['fastly.jsdelivr.net', 'testingcf.jsdelivr.net', 'gcore.jsdelivr.net']) {
+    const r = h.requests.find((x) => !x.settled && x.url.includes(host) && fileName(x) === 'a0.bin');
+    assert.ok(r, `a0.bin falls back to ${host}`);
+    r.reply(Buffer.alloc(0), { status: 403 });
+    await turn();
+  }
+  const rawReq = h.requests.find((x) => !x.settled && x.url === 'https://raw.githubusercontent.com/chiikabu/boi-portable/deadbeef/r36a/a0.bin');
+  assert.ok(rawReq, 'a0.bin falls back to raw.githubusercontent.com with clean path');
+  rawReq.reply(a0Bytes);
+  assert.deepEqual(Buffer.from(await h.provider.bytesFor('engine0', 0, 0)), a0Bytes);
+
+  // a4.bin (the 5th chunk, queued after a0.bin finishes) immediately starts on raw.githubusercontent.com!
+  await turn();
+  const a4Read = h.provider.bytesFor('engine4', 0, 0);
+  await turn();
+  const a4Reqs = h.requests.filter((x) => fileName(x) === 'a4.bin');
+  assert.equal(a4Reqs.length, 1, 'a4.bin hits the working mirror on its very first request');
+  assert.equal(a4Reqs[0].url, 'https://raw.githubusercontent.com/chiikabu/boi-portable/deadbeef/r36a/a4.bin');
+  a4Reqs[0].reply(a4Bytes);
+  assert.deepEqual(Buffer.from(await a4Read), a4Bytes);
+});
+
+test('portable R36 #36: streamFor records lastStreamError when a chunk fails', { timeout: 5000 }, async () => {
+  const data = chunkData(1, 1);
+  data.files['boot.wasm'] = { s: 0, at: 0, size: PIECE };
+  const h = deferredPortable(data, '?noranges=1');
+  await h.provider.ready;
+  pending(h, 'a0.bin', null).reply(Buffer.alloc(0), { status: 503 });
+  await turn();
+  const stream = h.provider.streamFor('boot.wasm');
+  const rd = stream.getReader();
+  const reading = rd.read();
+  await turn();
+  pending(h, 'a0.bin', null).reply(Buffer.alloc(0), { status: 503 });
+  await assert.rejects(reading, /HTTP 503/);
+  assert.match(String(h.provider.lastStreamError), /HTTP 503/, 'lastStreamError preserves underlying error for play.mjs');
+});
+
+test('portable R36 #28: ?coop=XXXXXX guest skips Stream A/B preload downloads (0 B)', { timeout: 5000 }, async () => {
+  const data = chunkData(4, 4);
+  const h = deferredPortable(data, '?coop=ABC234');
+  await h.provider.ready;
+  await turn();
+  assert.equal(h.requests.length, 0, 'coop guest downloads 0 chunks on ready');
+  assert.equal(h.provider.startPrefetch(), false, 'startPrefetch is disabled for coop guests');
+  assert.equal(h.requests.length, 0);
 });

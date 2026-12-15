@@ -66,14 +66,17 @@ test('the page: no accept list on the picker, and a file that is not a save is r
   assert.ok(input, 'the picker is there');
   assert.ok(!/accept=/.test(input[0]), 'no accept list: an iPhone greys out a .dat under one (issue 17)');
   assert.ok(page.includes('const kind = saveFileKind(buf);') && page.includes("if (!kind) throw new Error('NOT A SAVE FILE');"), 'told by its bytes, and refused when it is not one');
-  assert.ok(page.indexOf("if (!kind) throw new Error('NOT A SAVE FILE');") < page.indexOf('await writeSaves(db, items, false);\n  setTimeout(() => location.reload(), 1500);'), 'before anything is written');
+  const notSaveAt = page.indexOf("if (!kind) throw new Error('NOT A SAVE FILE');");
+  const writeAt = page.indexOf('await writeSaves(db, items, false);', notSaveAt);
+  const reloadAt = page.indexOf('setTimeout(() => location.reload(), 1500);', writeAt);
+  assert.ok(notSaveAt > 0 && writeAt > notSaveAt && reloadAt > writeAt, 'refused before anything is written and reloaded');
 });
 
 test('the page: the console is off until asked for, and its switch is the game\'s own byte', () => {
   const page = src('web', 'play.mjs'), boot = src('web', 'boot_web.mjs');
   assert.match(page, /'EnableDebugConsole=0', 'MaxScale=99'/, 'a first visit gets it off, as the game ships it');
   assert.ok(!/EnableDebugConsole=1/.test(page), 'nothing on the page turns it on unasked');
-  assert.ok(page.includes('const consoleUsable = !(coarsePointer || params.get(\'touch\') === \'1\');'), 'not offered where there are no keys to type with');
+  assert.ok(page.includes('const consoleUsable = true;'), 'offered on desktop and touch now that touch ships a built-in keyboard (Issue #50)');
   assert.ok(page.includes("setIniOption(text, 'EnableDebugConsole', on ? 1 : 0)"), 'the stored options.ini follows the row');
   // the two bytes: the Manager at [0x00c7169c]; Options.EnableDebugConsole +0x2a398 (the game's Lua setter 0x00897370),
   // Options.StreamerMode +0x2a3e0 (what the row with id 22 toggles, 0x009b2f11)

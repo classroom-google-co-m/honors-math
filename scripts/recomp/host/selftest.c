@@ -20,6 +20,9 @@
 #include "shim_decls.h"   /* the 622 imp_* declarations */
 #include "rtti_cases.h"   /* real RTTI chains from the image */
 uint32_t isaac_frames_presented(void);   /* host_shims_win.c frame counter */
+/* Override missing_fns.c's weak aborting stub so selftest can verify
+ * imp_vcruntime140__longjmp's restored CpuState directly (Issue #45). */
+void isaac_guest_longjmp(CpuState *restrict cpu) { (void)cpu; }
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +57,27 @@ static int selftest_ix_getter(lua_State *L) {
     lua_pushvalue(L, 1);
     lua_setglobal(L, "__ix_last");
     lua_pushstring(L, "got");
+    return 1;
+}
+static int selftest_ix_getter2(lua_State *L) {
+    (void)L;
+    lua_pushstring(L, "got2");
+    return 1;
+}
+static int selftest_ec_index_helper(lua_State *L) {
+    extern int isaac_lua_endclass_index_fast(lua_State *L, lua_CFunction *getter_fn,
+                                             void **getter_uv0, int *was_endclass);
+    lua_CFunction gfn = NULL;
+    void *guv = NULL;
+    int was_ec = 0;
+    int kind = isaac_lua_endclass_index_fast(L, &gfn, &guv, &was_ec);
+    if (kind == 1) {
+        lua_pushvalue(L, 1);
+        lua_call(L, 1, 1);
+        return 1;
+    }
+    if (kind == 0 || kind == 2) return 1;
+    lua_pushnil(L);
     return 1;
 }
 /* a getter that makes a new value userdata the way luabridge does: a pointer
@@ -224,6 +248,15 @@ int isaac_lifted_dispatch(uint32_t va, CpuState *restrict cpu) {
 #define SELFTEST_VCALL_EOF  0xDEAD0001u
 #define SELFTEST_VCALL_ZERO 0xDEAD0002u
 static unsigned g_vcalls;
+static uint32_t g_coop_mock_ep;
+static uint32_t g_coop_mock_game;
+static uint32_t g_coop_mock_log[8];
+static unsigned g_coop_mock_n;
+static int32_t  g_coop_mock_spawn_type = -1;
+static int32_t  g_coop_mock_set_slot = -1;
+static int32_t  g_coop_mock_start_ptype = -1;
+static int32_t  g_coop_mock_start_diff = -1;
+static uint32_t g_coop_mock_start_chal = 0xFFFFFFFFu;
 void isaac_guest_call(uint32_t va, CpuState *restrict cpu) {
     ++g_vcalls;
     if (!cpu) return;
@@ -236,6 +269,32 @@ void isaac_guest_call(uint32_t va, CpuState *restrict cpu) {
         return;
     }
 #endif
+    if (g_coop_mock_ep && (va == 0x009b9cd0u || va == 0x007a6450u || va == 0x009a8620u || va == 0x007bc740u || va == 0x009e9320u || va == 0x00958aa0u)) {
+        if (g_coop_mock_n < 8u) g_coop_mock_log[g_coop_mock_n++] = va;
+        if (va == 0x009b9cd0u) {
+            g_coop_mock_spawn_type = (int32_t)isaac_r32(cpu->ESP + 4u);
+            uint32_t pe = isaac_r32(g_coop_mock_game + 0x1baacu);
+            isaac_w32(pe, g_coop_mock_ep);
+            isaac_w32(g_coop_mock_game + 0x1baacu, pe + 4u);
+            cpu->EAX = g_coop_mock_ep;
+            return;
+        }
+        if (va == 0x007a6450u) {
+            g_coop_mock_set_slot = (int32_t)isaac_r32(cpu->ESP + 4u);
+            isaac_w32(cpu->ECX + 0x1618u, (uint32_t)g_coop_mock_set_slot);
+            cpu->EAX = 0u;
+            return;
+        }
+        if (va == 0x00958aa0u) {
+            g_coop_mock_start_ptype = (int32_t)isaac_r32(cpu->ESP + 4u);
+            g_coop_mock_start_chal  = isaac_r32(cpu->ESP + 8u);
+            g_coop_mock_start_diff  = (int32_t)isaac_r32(cpu->ESP + 0x68u);
+            cpu->EAX = 0u;
+            return;
+        }
+        cpu->EAX = 0u;
+        return;
+    }
     if (va == SELFTEST_VCALL_EOF) { cpu->EAX = 0xFFFFFFFFu; return; }
     cpu->EAX = 0;
 }
@@ -867,6 +926,407 @@ static void test_lazy_sound(void) {
           "lazy sound: a path without its end within 1 KB is not recorded (its PCM is read at load)");
     isaac_snd_lazy_set_filler(NULL);
 }
+/* Round 127: a recorded buffer in the game heap gives its space back until it is
+ * played (host_snd_lazy.c, isaac_guest_shrink); the buffers above are not heap
+ * blocks, so they stayed whole. */
+extern uint64_t isaac_heap_live(void);
+static void test_lazy_detach(void) {
+    const uint32_t S = ISAAC_STACK_TOP_VA - 0x80000u, self = S, path = S + 0x200u;
+    static const char p1[] = "sfx/detached.wav";
+    CpuState c; memset(&c, 0, sizeof c);
+    memset(isaac_g(S), 0, 0x400);
+    memcpy(isaac_g(path), p1, sizeof p1);
+    g_sf_self = self; g_sf_path = path; g_sf_ok = 1; g_sf_calls = 0;
+    isaac_snd_lazy_set_mode(1);
+    isaac_snd_lazy_set_detach(1);
+    isaac_snd_lazy_set_filler(fake_sound_fill);
+    const uint32_t N = 0x10000u;
+    const uint32_t before_left = isaac_guest_alloc(64), buf = isaac_guest_alloc(N), after_right = isaac_guest_alloc(64);
+    check(before_left && buf && after_right && buf > before_left && after_right > buf, "detach: a sample buffer between two others in the heap");
+    const uint64_t live0 = isaac_heap_live();
+    const uint32_t det0 = isaac_snd_lazy_detached();
+    isaac_w32(self + 0x50u, buf);
+    uint32_t sz = 0;
+    check(isaac_snd_lazy_begin(self, path, N) == 1u && isaac_snd_lazy_find(buf, &sz) && sz == N && isaac_snd_lazy_detached() == det0 + 1u,
+          "detach: the buffer is recorded with its whole size, and detached");
+    check(isaac_heap_live() + N - 0x40u <= live0 && isaac_heap_live() < live0,
+          "detach: its heap space, all but a stub, is free again");
+    uint32_t t = isaac_guest_alloc(N - 0x100u);
+    check(t > buf && t + N - 0x100u <= after_right, "detach: and the next allocation of that size is served from it");
+    memset(isaac_g(t), 0xC3, N - 0x100u);
+    isaac_w32(buf, 0x11111111u);                                  /* the stub is the game's: its bytes stay */
+    /* an upload of the block that now lives in the old tail is that block's, not the sample's */
+    check(isaac_snd_lazy_source(&c, t, 0x100u) == t && g_sf_calls == 0u, "detach: an upload of another buffer in the old space is left alone");
+    uint32_t real = isaac_snd_lazy_source(&c, buf, N);
+    check(real && real != buf && g_sf_calls == 1u && g_sf_ptr == real && g_sf_size == N && g_sf_target == real &&
+          !strcmp(g_sf_name, p1) && isaac_r32(real) == 0x5A5A5A5Au && isaac_r32(real + N - 4u) == 0x5A5A5A5Au,
+          "detach: its first upload reads the PCM into a block of its own, through the loader, and plays from there");
+    check(isaac_r32(t) == 0xC3C3C3C3u && isaac_r32(t + N - 0x104u) == 0xC3C3C3C3u && isaac_r32(buf) == 0x11111111u,
+          "detach: and nothing of the old space or the stub was written");
+    check(isaac_snd_lazy_source(&c, buf, N) == real && isaac_snd_lazy_source(&c, buf + 8u, 0x10u) == real + 8u && g_sf_calls == 1u,
+          "detach: later uploads, from anywhere in the stub, read the same block, without reading the file again");
+    check(isaac_snd_lazy_source(&c, buf + 16u, 0x10u) == buf + 16u, "detach: past the stub's 16 bytes is not the sample's");
+    const uint64_t live1 = isaac_heap_live();
+    isaac_guest_free(buf);
+    check(!isaac_snd_lazy_find(buf, NULL) && isaac_heap_live() + N <= live1,
+          "detach: the game frees the stub, and the block it played from goes with it");
+    isaac_guest_free(t);
+    /* a fill that fails: silence, and not read again */
+    g_sf_ok = 0;
+    const uint32_t b2 = isaac_guest_alloc(N);
+    isaac_w32(self + 0x50u, b2);
+    check(isaac_snd_lazy_begin(self, path, N) == 1u, "detach: a second sample recorded");
+    const uint32_t r2 = isaac_snd_lazy_source(&c, b2, N);
+    check(r2 && isaac_r32(r2) == 0u && isaac_r32(r2 + N - 4u) == 0u && g_sf_calls == 2u, "detach: a fill that fails plays silence");
+    check(isaac_snd_lazy_source(&c, b2, N) == r2 && g_sf_calls == 2u, "detach: and is not tried again");
+    g_sf_ok = 1;
+    isaac_guest_free(b2);
+    /* switched off: the buffer stays whole */
+    isaac_snd_lazy_set_detach(0);
+    const uint32_t b3 = isaac_guest_alloc(N);
+    isaac_w32(self + 0x50u, b3);
+    const uint64_t live3 = isaac_heap_live();
+    check(isaac_snd_lazy_begin(self, path, N) == 1u && isaac_heap_live() == live3 && isaac_snd_lazy_source(&c, b3, N) == b3 && g_sf_ptr == b3,
+          "detach: ISAAC_SND_DETACH=0 keeps the buffer whole and fills it where it is (round 98)");
+    isaac_guest_free(b3);
+    isaac_snd_lazy_set_detach(1);
+    /* under ISAAC_SND_VERIFY every buffer stays where the game put it */
+    isaac_snd_verify_set_mode(1);
+    const uint32_t b4 = isaac_guest_alloc(N);
+    isaac_w32(self + 0x50u, b4);
+    const uint64_t live4 = isaac_heap_live();
+    check(isaac_snd_lazy_begin(self, path, N) == 1u && isaac_heap_live() == live4, "detach: not under ISAAC_SND_VERIFY");
+    isaac_snd_verify_set_mode(0);
+    isaac_guest_free(b4);
+    /* shrink itself: only the start of a used block of the heap */
+    const uint32_t s5 = isaac_guest_alloc(0x400u);
+    check(!isaac_guest_shrink(S, 16u) && !isaac_guest_shrink(s5, 0x3f0u) && !isaac_guest_shrink(s5 + 0x3e8u, 16u) &&
+          isaac_guest_shrink(s5, 16u),
+          "shrink: refuses a pointer outside the heap, or a tail too small to be a block (from the start or from inside)");
+    isaac_guest_free(s5);
+    check(!isaac_guest_shrink(s5, 16u), "shrink: refuses a freed block");
+    {   /* a pointer inside its block (what a heap object's allocator returns): the block is
+         * found behind it, and everything up to p + keep stays. A payload that holds a
+         * header and footer of its own, but no block before it, is not taken for a block. */
+        const uint32_t s7 = isaac_guest_alloc(0x2000u), fake = s7 + 0x200u;
+        isaac_w32(fake, 0x40u); isaac_w32(fake + 4u, 1u); isaac_w32(fake + 0x3cu, 0x41u);
+        isaac_w32(fake - 4u, 0x99u);
+        const uint32_t q = fake + 0x10u;
+        check(isaac_guest_shrink(q, 16u) && (isaac_r32(s7 - 8u) & ~7u) == 0x230u && isaac_r32(fake) == 0x40u &&
+              !(isaac_r32(s7 - 8u + 0x230u + 4u) & 1u),
+              "shrink: a pointer 0x210 into its block keeps 0x210 + 16 bytes of it (block 0x230), past a look-alike header");
+        isaac_guest_free(s7);
+        const uint32_t s8 = isaac_guest_alloc(0x2000u);
+        check(isaac_guest_shrink(s8 + 0x40u, 16u) && (isaac_r32(s8 - 8u) & ~7u) == 0x60u,
+              "shrink: and a pointer 0x40 in, block 0x60 (0x40 + 16 + header + footer)");
+        isaac_guest_free(s8);
+        const uint32_t s9 = isaac_guest_alloc(0x4000u);
+        check(!isaac_guest_shrink(s9 + 0x1100u, 16u), "shrink: a pointer more than 4 KB into its block is refused");
+        isaac_guest_free(s9);
+    }
+    /* the freed tail joins a free block right after it: one block, not two side by side.
+     * Shrinking one block twice puts the second tail right before the first, which is free.
+     * Block headers: {size, flags at +4}, payload 8 bytes in, footer the last dword. */
+    {
+        const uint32_t a6 = isaac_guest_alloc(N), ab = a6 - 8u;
+        check(a6 && isaac_guest_shrink(a6, 0x8000u), "shrink: a block shrinks to half");
+        const uint32_t t1 = ab + (isaac_r32(ab) & ~7u), end1 = t1 + (isaac_r32(t1) & ~7u);
+        check(isaac_guest_shrink(a6, 16u), "shrink: and again, to a stub, its first tail free after it");
+        const uint32_t t2 = ab + (isaac_r32(ab) & ~7u), ts = isaac_r32(t2) & ~7u;
+        check((isaac_r32(ab) & ~7u) == 32u && t2 < t1 && !(isaac_r32(t2 + 4u) & 1u) && t2 + ts == end1 &&
+              (isaac_r32(t2 + ts - 4u) & ~7u) == ts,
+              "shrink: one free block runs from the stub's end to where the first tail ended, footer and all");
+        isaac_guest_free(a6);
+    }
+    isaac_guest_free(before_left); isaac_guest_free(after_right);
+    isaac_snd_lazy_set_filler(NULL);
+    isaac_snd_lazy_set_mode(0);
+}
+
+/* Release 32: passive KAGE archive index + floor preloader + idle GL drip tests. */
+static char     g_r32_last_json[8192];
+static uint32_t g_r32_hint_count;
+static double   g_r32_devmem_gb = 16.0;
+static void r32_hint_cb(const char *json) {
+    ++g_r32_hint_count;
+    snprintf(g_r32_last_json, sizeof g_r32_last_json, "%s", json ? json : "");
+}
+static double r32_devmem_cb(void) { return g_r32_devmem_gb; }
+static void r32_kage_hash(const char *full_path, uint32_t *h1_out, uint32_t *h2_out) {
+    uint32_t h1 = 0x1505u, h2 = 0x5bb2220eu;
+    for (const char *p = full_path; *p; ++p) {
+        uint8_t c = (uint8_t)*p;
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
+        if (c == '\\') c = '/';
+        h1 = h1 * 33u + c;
+        h2 = (h2 ^ c) * 0x01000193u;
+    }
+    *h1_out = h1; *h2_out = h2;
+}
+static void r32_put32(uint8_t *b, uint32_t off, uint32_t v) {
+    b[off + 0] = (uint8_t)(v & 0xffu);
+    b[off + 1] = (uint8_t)((v >> 8) & 0xffu);
+    b[off + 2] = (uint8_t)((v >> 16) & 0xffu);
+    b[off + 3] = (uint8_t)((v >> 24) & 0xffu);
+}
+static void r32_put_slice(uint8_t *dst, uint32_t win_off, uint32_t win_len,
+                          uint32_t at, const uint8_t *src, uint32_t n) {
+    uint64_t lo = (uint64_t)win_off > (uint64_t)at ? (uint64_t)win_off : (uint64_t)at;
+    uint64_t hi = (uint64_t)win_off + win_len < (uint64_t)at + n ? (uint64_t)win_off + win_len : (uint64_t)at + n;
+    if (lo < hi) memcpy(dst + (lo - win_off), src + (lo - at), (size_t)(hi - lo));
+}
+static int r32_arch_preader(const char *src, uint8_t *dst, uint32_t off, uint32_t len) {
+    memset(dst, 0, len);
+    if (strcmp(src, "resources/packed/r32_afterbirth.a") == 0) {
+        /* 2 MiB + 4096 B archive with 2-record table split across the 1 MiB boundary */
+        uint8_t hdr[14], tbl[40];
+        uint32_t toff = (1u << 20) - 20u;
+        memcpy(hdr, "ARCH000", 7); hdr[7] = 2u; r32_put32(hdr, 8u, toff); hdr[12] = 2u; hdr[13] = 0u;
+        uint32_t h1 = 0, h2 = 0;
+        r32_kage_hash("resources/gfx/backdrop/01_basement.png", &h1, &h2);
+        r32_put32(tbl, 0u, h1); r32_put32(tbl, 4u, h2); r32_put32(tbl, 8u, 0x1000u); r32_put32(tbl, 12u, 1234u); r32_put32(tbl, 16u, 0u);
+        r32_kage_hash("resources/music/diptera sonata(basement).ogg", &h1, &h2);
+        r32_put32(tbl, 20u, h1); r32_put32(tbl, 24u, h2); r32_put32(tbl, 28u, 0x100200u); r32_put32(tbl, 32u, 1500000u); r32_put32(tbl, 36u, 0u);
+        r32_put_slice(dst, off, len, 0u, hdr, sizeof hdr);
+        r32_put_slice(dst, off, len, toff, tbl, sizeof tbl);
+        return (int)len;
+    }
+    if (strcmp(src, "resources/packed/r32_afterbirthp.a") == 0) {
+        /* 2 MiB + 4096 B archive: table in window 1, downpour.ogg in un-resident window 2 */
+        uint8_t hdr[14], tbl[40];
+        uint32_t toff = (1u << 20) + 128u;
+        memcpy(hdr, "ARCH000", 7); hdr[7] = 2u; r32_put32(hdr, 8u, toff); hdr[12] = 2u; hdr[13] = 0u;
+        uint32_t h1 = 0, h2 = 0;
+        r32_kage_hash("resources/gfx/backdrop/01_basement.png", &h1, &h2);
+        r32_put32(tbl, 0u, h1); r32_put32(tbl, 4u, h2); r32_put32(tbl, 8u, 0x2000u); r32_put32(tbl, 12u, 5678u); r32_put32(tbl, 16u, 0u);
+        r32_kage_hash("resources/music/repentance/downpour.ogg", &h1, &h2);
+        r32_put32(tbl, 20u, h1); r32_put32(tbl, 24u, h2); r32_put32(tbl, 28u, (2u << 20) + 64u); r32_put32(tbl, 32u, 1024u); r32_put32(tbl, 36u, 0u);
+        r32_put_slice(dst, off, len, 0u, hdr, sizeof hdr);
+        r32_put_slice(dst, off, len, toff, tbl, sizeof tbl);
+        return (int)len;
+    }
+    return -1;
+}
+static void r32_read_win_at(const char *path, uint32_t off1, uint32_t off2) {
+    uint32_t scratch = isaac_guest_alloc(512u);
+    uint32_t pbuf = scratch, mbuf = scratch + 256u, rbuf = scratch + 320u;
+    memcpy(isaac_g(pbuf), path, strlen(path) + 1u);
+    memcpy(isaac_g(mbuf), "rb", 3u);
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+    isaac_w32(cpu.ESP, 0xDEADBEEFu); isaac_w32(cpu.ESP + 4u, pbuf); isaac_w32(cpu.ESP + 8u, mbuf);
+    imp_api_ms_win_crt_stdio__fopen(&cpu);
+    uint32_t fh = cpu.EAX;
+    if (fh) {
+        uint32_t offs[2] = { off1, off2 };
+        for (unsigned i = 0; i < 2u; ++i) {
+            memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu); isaac_w32(cpu.ESP + 4u, fh);
+            isaac_w32(cpu.ESP + 8u, offs[i]); isaac_w32(cpu.ESP + 12u, 0u);
+            imp_api_ms_win_crt_stdio__fseek(&cpu);
+            memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu); isaac_w32(cpu.ESP + 4u, rbuf);
+            isaac_w32(cpu.ESP + 8u, 1u); isaac_w32(cpu.ESP + 12u, 16u); isaac_w32(cpu.ESP + 16u, fh);
+            imp_api_ms_win_crt_stdio__fread(&cpu);
+        }
+        memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+        isaac_w32(cpu.ESP, 0xDEADBEEFu); isaac_w32(cpu.ESP + 4u, fh);
+        imp_api_ms_win_crt_stdio__fclose(&cpu);
+    }
+    isaac_guest_free(scratch);
+}
+static void test_r32_preload(void) {
+    extern void isaac_fs_set_lazy_preader(int (*fn)(const char *, uint8_t *, uint32_t, uint32_t));
+    extern void isaac_fs_set_window_min(uint32_t bytes);
+    extern void isaac_preload_set_hint_cb(void (*cb)(const char *json));
+    extern void isaac_gl_lazy_set_drip_hooks(int (*exec_fn)(uint32_t, double *), double (*devmem_fn)(void));
+    extern void isaac_gl_lazy_set_settled(void);
+    extern void isaac_gl_lazy_drip_reset(void);
+
+    /* 1. Passive KAGE archive index (split-window out-of-order + DLC priority) */
+    const uint32_t ab_sz  = (2u << 20) + 4096u;
+    const uint32_t abp_sz = (2u << 20) + 4096u;
+    isaac_fs_set_lazy_preader(r32_arch_preader);
+    isaac_fs_set_window_min(1u);
+    check(isaac_fs_seed_lazy("resources/packed/r32_afterbirth.a", ab_sz) == 1
+          && isaac_fs_seed_lazy("resources/packed/r32_afterbirthp.a", abp_sz) == 1,
+          "r32 arch: seeded two synthetic windowed KAGE archives");
+    /* Read window 1 BEFORE window 0 on afterbirth.a to verify split-table assembly */
+    r32_read_win_at("resources/packed/r32_afterbirth.a", (1u << 20), 0u);
+    const char *src = NULL; uint32_t off = 0u, sz = 0u;
+    check(isaac_fs_archive_lookup("GFX\\Backdrop\\01_Basement.PNG", &src, &off, &sz) == 1
+          && strcmp(src, "resources/packed/r32_afterbirth.a") == 0
+          && off == 0x1000u && sz == 1234u,
+          "r32 arch: split-window table indexed out-of-order with case/slash folding");
+    /* Now mount afterbirthp.a (higher DLC priority) and confirm override */
+    r32_read_win_at("resources/packed/r32_afterbirthp.a", 0u, (1u << 20) + 128u);
+    check(isaac_fs_archive_lookup("resources/gfx/backdrop/01_basement.png", &src, &off, &sz) == 1
+          && strcmp(src, "resources/packed/r32_afterbirthp.a") == 0
+          && off == 0x2000u && sz == 5678u
+          && isaac_fs_archive_file_size(src) == abp_sz,
+          "r32 arch: afterbirthp.a overrides afterbirth.a and reports exact archive size");
+    check(isaac_fs_archive_lookup("music/does_not_exist.ogg", &src, &off, &sz) == 0,
+          "r32 arch: missing path returns 0");
+
+    /* 2. Floor preloader tick (Game/Level/RoomDescriptor/Spawn walk + idle_ok guard) */
+    uint32_t saved_game = isaac_r32(0x00c71678u);
+    isaac_preload_reset();
+    isaac_gl_lazy_drip_reset();
+    g_r32_hint_count = 0u; g_r32_last_json[0] = '\0';
+    isaac_preload_set_hint_cb(r32_hint_cb);
+
+    isaac_w32(0x00c71678u, 0u);
+    check(isaac_preload_tick() == 0 && g_r32_hint_count == 0u,
+          "r32 preload: Game==0 is a safe no-op");
+
+    uint32_t game  = isaac_guest_alloc(0x26500u);
+    uint32_t room  = isaac_guest_alloc(0x01d20u);
+    uint32_t cfgs  = isaac_guest_alloc(0x400u);
+    memset(isaac_g(game), 0, 0x26500u);
+    memset(isaac_g(room), 0, 0x01d20u);
+    memset(isaac_g(cfgs), 0, 0x400u);
+
+    uint32_t cfg0 = cfgs, cfg1 = cfgs + 0x80u, cfg2 = cfgs + 0x100u, cfg2_ov = cfgs + 0x180u;
+    uint32_t sp0  = cfgs + 0x200u, ent0 = cfgs + 0x280u;
+    /* Room 0: start room (Type=1) */
+    isaac_w32(cfg0 + 0x8u, 1u);
+    /* Room 1: Boss room (Type=5, Subtype=20 Monstro) with 1 spawn: Monstro (20,0) + Pickup (5,10) */
+    isaac_w32(cfg1 + 0x8u, 5u);
+    isaac_w32(cfg1 + 0x10u, 20u);
+    isaac_w32(cfg1 + 0x40u, sp0);
+    isaac_w16(cfg1 + 0x44u, 1u);
+    isaac_w32(sp0 + 0x4u, ent0);
+    *(uint8_t *)isaac_g(sp0 + 0x8u) = 2u;
+    isaac_w32(ent0 + 0x0u, 20u); isaac_w16(ent0 + 0x4u, 0u);     /* enemy: kept */
+    isaac_w32(ent0 + 0xcu, 5u);  isaac_w16(ent0 + 0x10u, 10u);   /* pickup (<10): filtered */
+    /* Room 2: Data=Normal(1), OverrideData=Shop(2) */
+    isaac_w32(cfg2 + 0x8u, 1u);
+    isaac_w32(cfg2_ov + 0x8u, 2u);
+
+    isaac_w32(game + 0x0u, 1u);             /* Stage 1 (Basement I) */
+    isaac_w32(game + 0x4u, 0u);             /* StageType 0 */
+    isaac_w32(game + 0x14u + 0u * 0xb8u + 0x10u, cfg0);
+    isaac_w32(game + 0x14u + 1u * 0xb8u + 0x10u, cfg1);
+    isaac_w32(game + 0x14u + 2u * 0xb8u + 0x10u, cfg2);
+    isaac_w32(game + 0x14u + 2u * 0xb8u + 0x14u, cfg2_ov);
+    isaac_w32(game + 0x182ccu, 3u);         /* m_RoomCount = 3 */
+    isaac_w32(game + 0x18300u, room);       /* m_Room */
+    isaac_w32(game + 0x1b83cu, 0u);         /* RoomTransition idle */
+    isaac_w32(game + 0x1bb88u, 0x12345678u);/* StartSeed */
+    isaac_w32(room + 0x1264u, 10u);         /* EntityList.count = 10 */
+    isaac_w32(room + 0x1d18u, 1u);          /* Backdrop = 1 (Basement) */
+    isaac_w32(0x00c71678u, game);
+
+    int idle1 = isaac_preload_tick();
+    check(isaac_fs_window_resident("resources/packed/r32_afterbirthp.a", 0u) == 1
+          && isaac_fs_window_resident("resources/packed/r32_afterbirth.a", 2097152u) == 0,
+          "r32 arch: window residency accurately distinguishes resident vs un-resident windows");
+    check(g_r32_hint_count == 1u && idle1 == 0
+          && strstr(g_r32_last_json, "\"gen\":1") != NULL
+          && strstr(g_r32_last_json, "\"stageKey\":\"1:0:basement\"") != NULL
+          && strstr(g_r32_last_json, "\"isNewRun\":true") != NULL
+          && strstr(g_r32_last_json, "\"bossIds\":[20]") != NULL
+          && strstr(g_r32_last_json, "\"entities\":[[20,0]]") != NULL
+          && strstr(g_r32_last_json, "\"shop\"") != NULL
+          && strstr(g_r32_last_json, "\"boss_20\"") != NULL
+          && strstr(g_r32_last_json, "\"020.000\"") != NULL
+          && strstr(g_r32_last_json, "[\"resources/packed/r32_afterbirthp.a\",0,1048576]") == NULL
+          && strstr(g_r32_last_json, "[\"resources/packed/r32_afterbirth.a\",1048576,1048576]") == NULL
+          && strstr(g_r32_last_json, "[\"resources/packed/r32_afterbirth.a\",2097152,4096]") != NULL,
+          "r32 preload: floor 1 skips resident windows and emits un-resident continuation + boss/spawn/modHints");
+
+    /* Frame 2: steady-state does not re-emit; still within 2-frame settle guard */
+    check(isaac_preload_tick() == 0 && g_r32_hint_count == 1u,
+          "r32 preload: steady frame 2 does not re-emit and keeps idle_ok=0");
+    /* Frame 3: mid-transition blocks idle drip */
+    isaac_w32(game + 0x1b83cu, 2u);
+    check(isaac_preload_tick() == 0, "r32 preload: RoomTransition active -> idle_ok=0");
+    /* Frame 4: heavy combat (> 48 entities) blocks idle drip */
+    isaac_w32(game + 0x1b83cu, 0u);
+    isaac_w32(room + 0x1264u, 60u);
+    check(isaac_preload_tick() == 0, "r32 preload: heavy combat (60 entities) -> idle_ok=0");
+    /* Frame 5: calm room allows idle drip */
+    isaac_w32(room + 0x1264u, 12u);
+    check(isaac_preload_tick() == 1, "r32 preload: calm settled room -> idle_ok=1");
+
+    /* Stage 2 Downpour (same seed -> isNewRun:false, hits un-resident afterbirthp.a downpour.ogg) */
+    isaac_w32(game + 0x0u, 2u);
+    isaac_w32(game + 0x4u, 4u);
+    int idle_f2 = isaac_preload_tick();
+    check(g_r32_hint_count == 2u && idle_f2 == 0
+          && strstr(g_r32_last_json, "\"gen\":2") != NULL
+          && strstr(g_r32_last_json, "\"stageKey\":\"2:4:downpour\"") != NULL
+          && strstr(g_r32_last_json, "\"isNewRun\":false") != NULL
+          && strstr(g_r32_last_json, "[\"resources/packed/r32_afterbirthp.a\",2097152,4096]") != NULL,
+          "r32 preload: stage 2 Downpour increments gen, sets isNewRun=false & resets settle guard");
+
+    /* New seed + wild guest pointers in RoomDescriptor[1] must never trap */
+    isaac_w32(game + 0x0u, 1u);
+    isaac_w32(game + 0x4u, 0u);
+    isaac_w32(game + 0x1bb88u, 0xdeadbeefu);
+    isaac_w32(game + 0x14u + 1u * 0xb8u + 0x10u, 0xdead0000u);
+    isaac_preload_tick();
+    check(g_r32_hint_count == 3u
+          && strstr(g_r32_last_json, "\"gen\":3") != NULL
+          && strstr(g_r32_last_json, "\"isNewRun\":true") != NULL,
+          "r32 preload: new seed sets isNewRun=true and ignores wild guest RoomDescriptor pointers");
+
+    /* 3. Idle GL texture drip integration (low-RAM skip, busy skip, floor-first priority) */
+    {
+        uint32_t w = 128u, h = 128u; /* 64 KiB RGBA (>= LAZY_MIN) */
+        uint8_t *rgba_color = (uint8_t *)malloc(w * h * 4u);
+        uint8_t *rgba_gray  = (uint8_t *)malloc(w * h * 4u);
+        if (rgba_color && rgba_gray) {
+            for (uint32_t i = 0; i < w * h; ++i) {
+                rgba_color[i * 4 + 0] = 200u; rgba_color[i * 4 + 1] = 40u;
+                rgba_color[i * 4 + 2] = 20u;  rgba_color[i * 4 + 3] = 255u;
+                rgba_gray[i * 4 + 0] = 255u;  rgba_gray[i * 4 + 1] = 255u;
+                rgba_gray[i * 4 + 2] = 255u;  rgba_gray[i * 4 + 3] = 255u;
+            }
+            isaac_gl_lazy_set_settled();
+            int d1 = isaac_lazy_tex_defer(9101u, 0x0DE1u, 0u, 0x1908u, w, h, 0u, 0x1908u, 0x1401u, rgba_color);
+            int d2 = isaac_lazy_tex_defer(9102u, 0x0DE1u, 0u, 0x1908u, w, h, 0u, 0x1908u, 0x1401u, rgba_gray);
+            isaac_lazy_drip_stats st;
+            g_r32_devmem_gb = 4.0;
+            isaac_gl_lazy_set_drip_hooks(NULL, r32_devmem_cb);
+            int r_low = isaac_gl_lazy_drip(5.0);
+            isaac_gl_lazy_drip_stats(&st);
+            check(d1 == 1 && d2 == 1 && r_low == 0 && st.drip_skipped_lowram == 1u && st.drip_count == 0u,
+                  "r32 gl drip: deviceMemory < 8 GB skips drip and counts drip_skipped_lowram");
+            g_r32_devmem_gb = 16.0;
+            isaac_gl_lazy_set_drip_hooks(NULL, r32_devmem_cb);
+            int r_busy = isaac_gl_lazy_drip(0.0);
+            isaac_gl_lazy_drip_stats(&st);
+            check(r_busy == 0 && st.drip_skipped_busy == 1u && st.drip_count == 0u,
+                  "r32 gl drip: zero frame budget skips drip and counts drip_skipped_busy");
+            int r_ok = isaac_gl_lazy_drip(5.0);
+            isaac_gl_lazy_drip_stats(&st);
+            check(r_ok == 1 && st.drip_count == 1u && !isaac_lazy_tex_pending(9101u),
+                  "r32 gl drip: idle desktop frame drips current-floor color texture");
+            isaac_lazy_tex_drop(9101u);
+            isaac_lazy_tex_drop(9102u);
+        }
+        free(rgba_color);
+        free(rgba_gray);
+    }
+
+    /* Clean up test fixtures */
+    isaac_w32(0x00c71678u, saved_game);
+    isaac_guest_free(cfgs);
+    isaac_guest_free(room);
+    isaac_guest_free(game);
+    isaac_preload_set_hint_cb(NULL);
+    isaac_preload_reset();
+    isaac_gl_lazy_drip_reset();
+    isaac_gl_lazy_set_drip_hooks(NULL, NULL);
+    /* Drop synthetic windowed archive entries via empty seed replacement */
+    isaac_fs_seed("resources/packed/r32_afterbirth.a", NULL, 0u);
+    isaac_fs_seed("resources/packed/r32_afterbirthp.a", NULL, 0u);
+    isaac_fs_set_lazy_preader(NULL);
+    isaac_fs_set_window_min(0u);
+}
+
 static void test_thread_naps(void) {
     check(!isaac_threads_napping(0.0, 100.0), "thread naps: a job that never slept runs every frame");
     check(isaac_threads_napping(150.0, 100.0), "thread naps: a job whose Sleep ends at 150 sits out the frame at 100");
@@ -1061,6 +1521,34 @@ static void test_input_edges(void) {
           "render gate (press): and its present is paced like any drawn in-between frame (asked once)");
     check(isaac_render_gate_decide_input(161.0, 1, 3u, 1) == 0 && isaac_render_gate_kept() == 1u,
           "render gate (press): a later pass before the next tick is drawn anyway and keeps nothing more");
+    /* Release 33: heavy-frame phase hint for Lua GC + Node limiter-skip default */
+    {
+        isaac_render_gate_reset();
+        check(isaac_web_frame_limiter_skip() == 0,
+              "frame limiter skip: off on non-web builds");
+        check(isaac_render_gate_next_is_heavy() == 0,
+              "render gate next_is_heavy: 0 after reset");
+        isaac_render_gate_resumed(0.0);
+        isaac_render_gate_decide_input(5.0, 1, 1u, 0);        /* first sighting */
+        isaac_render_gate_presenting(8.0);
+        isaac_render_gate_resumed(16.0);
+        isaac_render_gate_decide_input(21.0, 1, 2u, 0);       /* tick (update 5 ms) */
+        check(isaac_render_gate_next_is_heavy() == 0,
+              "render gate next_is_heavy: 0 after tick (upcoming pass is light odd frame)");
+        isaac_render_gate_presenting(24.0);                   /* render 3 ms */
+        isaac_render_gate_resumed(32.0);
+        check(isaac_render_gate_decide_input(33.0, 1, 2u, 0) == 0 && isaac_render_gate_next_is_heavy() == 1,
+              "render gate next_is_heavy: 1 after drawn odd frame (upcoming pass is heavy tick)");
+        check(isaac_render_gate_decide_input(49.0, 1, 2u, 0) == 0 && isaac_render_gate_next_is_heavy() == 0,
+              "render gate next_is_heavy: 0 on paused/repeated non-tick pass (no GC starvation)");
+        isaac_render_gate_resumed(50.0);
+        isaac_render_gate_decide_input(65.0, 1, 3u, 0);       /* heavy tick */
+        isaac_render_gate_presenting(85.0);                   /* 20 ms render -> forces odd skip */
+        isaac_render_gate_resumed(86.0);
+        check(isaac_render_gate_decide_input(87.0, 1, 3u, 0) == 1 && isaac_render_gate_next_is_heavy() == 0,
+              "render gate next_is_heavy: 0 after skipped odd frame (30 fps fallback never starves GC)");
+        isaac_render_gate_reset();
+    }
 
     /* off the devices: the input manager's vector at [0x00c57b18 + 8, + 0xc) */
     {
@@ -1151,6 +1639,7 @@ static uint8_t win_byte(uint32_t off) { return (uint8_t)(off * 7u + 3u); }
 static int g_persist_calls, g_unlink_calls;
 static uint32_t g_persist_len;
 static char g_persist_key[256];
+static char g_unlink_key[256];
 static uint8_t g_persist_data[64];
 static uintptr_t g_persist_pointer;
 static int selftest_persist(const char *key, const char *src, const uint8_t *data, uint32_t len) {
@@ -1162,7 +1651,12 @@ static int selftest_persist(const char *key, const char *src, const uint8_t *dat
     if (len) memcpy(g_persist_data, data, len < sizeof g_persist_data ? len : sizeof g_persist_data);
     return 1;
 }
-static int selftest_unlink(const char *key, const char *src) { (void)key; (void)src; ++g_unlink_calls; return 1; }
+static int selftest_unlink(const char *key, const char *src) {
+    (void)src;
+    ++g_unlink_calls;
+    snprintf(g_unlink_key, sizeof g_unlink_key, "%s", key);
+    return 1;
+}
 
 static int selftest_preader(const char *src, uint8_t *dst, uint32_t off, uint32_t len) {
     (void)src;
@@ -1218,6 +1712,309 @@ static int selftest_fs_read_is(uint32_t scratch, const char *path,
 }
 
 
+/* Issue #31: GameState / ItemPool / RerunState deserialization guards. */
+static void test_gamestate_guard(void) {
+    isaac_gamestate_reset_rejects();
+    check(isaac_gamestate_rejects() == 0u, "gamestate guard: reject counter starts at 0");
+    /* valid 4-byte reads at zero, typical, and boundary element counts */
+    check(isaac_gamestate_count_ok(0x009d859cu, 4u, 0u, 4u) == 1,
+          "gamestate guard: empty u32 vector accepted");
+    check(isaac_gamestate_count_ok(0x009d859cu, 4u, 1024u, 4u) == 1,
+          "gamestate guard: normal u32 vector accepted");
+    check(isaac_gamestate_count_ok(0x009d859cu, 4u, ISAAC_GAMESTATE_MAX_ELEMS, 4u) == 1,
+          "gamestate guard: max-elems u32 vector accepted");
+    check(isaac_gamestate_count_ok(0x009cdd58u, 4u, ISAAC_GAMESTATE_MAX_ELEMS, 8u) == 1,
+          "gamestate guard: max-elems pair vector (8 MiB <= 16 MiB) accepted");
+    check(isaac_gamestate_rejects() == 0u, "gamestate guard: valid reads record 0 rejects");
+    /* EOF / short reads -- including Issue #31's exact stale guest stack pointer 0x19feabd8 */
+    check(isaac_gamestate_count_ok(0x009d859cu, 0u, 0x19feabd8u, 4u) == 0,
+          "gamestate guard: EOF with stale stack pointer 0x19feabd8 rejected");
+    check(isaac_gamestate_count_ok(0x009d859cu, 0u, 1u, 4u) == 0,
+          "gamestate guard: EOF rejected even if uninitialized slot holds small count");
+    check(isaac_gamestate_count_ok(0x009ce781u, 2u, 4u, 4u) == 0,
+          "gamestate guard: short 2-byte read rejected");
+    /* Issue #31's exact misaligned ItemPool bool array count 0x01010101 (16,843,009) */
+    check(isaac_gamestate_count_ok(0x009cdd58u, 4u, 0x01010101u, 8u) == 0,
+          "gamestate guard: misaligned 0x01010101 pair count rejected");
+    /* boundary, byte-budget, overflow, and zero elem_bytes rejections */
+    check(isaac_gamestate_count_ok(0x009d859cu, 4u, ISAAC_GAMESTATE_MAX_ELEMS + 1u, 4u) == 0,
+          "gamestate guard: count > MAX_ELEMS rejected");
+    check(isaac_gamestate_count_ok(0x009cdd58u, 4u, ISAAC_GAMESTATE_MAX_ELEMS, 20u) == 0,
+          "gamestate guard: count * elem_bytes > MAX_BYTES rejected");
+    check(isaac_gamestate_count_ok(0x009d859cu, 4u, 0x40000000u, 4u) == 0,
+          "gamestate guard: 32-bit multiply-wrap count 0x40000000 rejected");
+    check(isaac_gamestate_count_ok(0x009d859cu, 4u, 1u, 0u) == 0,
+          "gamestate guard: elem_bytes == 0 rejected");
+    check(isaac_gamestate_rejects() == 8u, "gamestate guard: 8 bad reads counted");
+    isaac_gamestate_load_reject(0x009cda19u, "ItemPool::LoadState");
+    check(isaac_gamestate_rejects() == 9u, "gamestate guard: load_reject increments counter");
+    isaac_gamestate_reset_rejects();
+}
+
+/* Performance optimizations selftest: heap O(1) bin bitmask + in-place realloc
+ * + FLAG_LAZY/scan_all, single-pass GL location cache, RB-tree find fastpath,
+ * and stb_vorbis codebook decode fastpath. */
+static void test_perf_optimizations(void) {
+    /* 1. Heap: in-place realloc (fit, shrink, forward-coalesce grow, fallback) & O(1) bins */
+    {
+        extern uint32_t isaac_guest_alloc(uint32_t n);
+        extern void     isaac_guest_free(uint32_t p);
+        extern uint32_t isaac_guest_realloc(uint32_t p, uint32_t n);
+        uint32_t a = isaac_guest_alloc(128u);
+        uint32_t b = isaac_guest_alloc(128u);
+        uint32_t c = isaac_guest_alloc(128u); /* fence after b */
+        check(a && b && c, "perf heap: three adjacent 128-byte blocks allocated");
+        memset(isaac_g(a), 0x42, 128u);
+        memset(isaac_g(b), 0x77, 128u);
+        /* shrink a in place from 128 -> 32 */
+        uint64_t live0 = isaac_heap_live();
+        uint32_t a2 = isaac_guest_realloc(a, 32u);
+        uint64_t live1 = isaac_heap_live();
+        check(a2 == a && live1 < live0 && ((const uint8_t *)isaac_g(a2))[31] == 0x42,
+              "perf heap: realloc shrink keeps pointer, bytes, and returns tail to heap");
+        /* free b -> a2 can now forward-coalesce grow past its original 128 bytes into b's space! */
+        isaac_guest_free(b);
+        uint32_t a3 = isaac_guest_realloc(a2, 192u);
+        check(a3 == a2 && ((const uint8_t *)isaac_g(a3))[0] == 0x42 && ((const uint8_t *)isaac_g(a3))[31] == 0x42,
+              "perf heap: realloc forward-coalesce grows in place without copying");
+        /* grow a3 past c (blocked by c) -> must relocate cleanly and keep bytes */
+        ((uint8_t *)isaac_g(a3))[191] = 0x99;
+        uint32_t a4 = isaac_guest_realloc(a3, 4096u);
+        check(a4 && a4 != a3 && ((const uint8_t *)isaac_g(a4))[0] == 0x42 && ((const uint8_t *)isaac_g(a4))[191] == 0x99,
+              "perf heap: realloc relocates when next block is busy and preserves payload");
+        isaac_guest_free(a4);
+        isaac_guest_free(c);
+
+        /* O(1) bin bitmask across exact (<512) and power-of-two (>=512) classes */
+        uint32_t ps[20];
+        static const uint32_t sizes[20] = { 16, 24, 32, 48, 64, 96, 128, 256, 480, 504,
+                                            512, 768, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072 };
+        int all_ok = 1;
+        for (int i = 0; i < 20; ++i) { ps[i] = isaac_guest_alloc(sizes[i]); if (!ps[i]) all_ok = 0; }
+        for (int i = 0; i < 20; i += 2) isaac_guest_free(ps[i]);
+        for (int i = 0; i < 20; i += 2) { ps[i] = isaac_guest_alloc(sizes[i]); if (!ps[i]) all_ok = 0; }
+        for (int i = 0; i < 20; ++i) isaac_guest_free(ps[i]);
+        check(all_ok, "perf heap: O(1) bin bitmask serves exact and power-of-two size classes");
+
+        /* FLAG_LAZY + g_isaac_snd_scan_all invariant */
+        uint32_t scan0 = g_isaac_snd_scan_all;
+        uint32_t sbuf = isaac_guest_alloc(4096u);
+        check(isaac_snd_lazy_record(sbuf, 4096u, "sfx/perf_lazy.wav") == 1 && g_isaac_snd_scan_all == scan0,
+              "perf heap: heap-backed lazy sound marks FLAG_LAZY without bumping scan_all");
+        check(isaac_guest_shrink(sbuf, 16u) == 1, "perf heap: shrink preserves FLAG_LAZY on stub");
+        isaac_guest_free(sbuf);
+        check(!isaac_snd_lazy_find(sbuf, NULL),
+              "perf heap: freeing FLAG_LAZY stub notifies host_snd_lazy and removes record");
+        /* Non-heap address must bump scan_all and clear it on removal */
+        uint32_t fake_va = 0x00e01234u;
+        check(isaac_snd_lazy_record(fake_va, 64u, "sfx/perf_unmarked.wav") == 1 && g_isaac_snd_scan_all == scan0 + 1u,
+              "perf heap: non-heap lazy sound sets scan_all fallback");
+        isaac_snd_lazy_freed(fake_va, 64u);
+        check(g_isaac_snd_scan_all == scan0 && !isaac_snd_lazy_find(fake_va, NULL),
+              "perf heap: removing unmarked lazy sound restores scan_all");
+    }
+
+    /* 2. GL location cache: single-pass hash+len, prefix distinction, max-length & flush */
+    {
+        isaac_glc_reset();
+        int32_t loc = -99;
+        isaac_glc_loc_put(7u, 0u, "u", 1);
+        isaac_glc_loc_put(7u, 0u, "u0", 2);
+        isaac_glc_loc_put(7u, 0u, "u00", 3);
+        isaac_glc_loc_put(7u, 1u, "u", 11);
+        char max47[48], over48[49];
+        memset(max47, 'a', 47); max47[47] = 0;
+        memset(over48, 'b', 48); over48[48] = 0;
+        isaac_glc_loc_put(7u, 0u, max47, 47);
+        isaac_glc_loc_put(7u, 0u, over48, 48);
+        check(isaac_glc_loc_get(7u, 0u, "u", &loc) && loc == 1 &&
+              isaac_glc_loc_get(7u, 0u, "u0", &loc) && loc == 2 &&
+              isaac_glc_loc_get(7u, 0u, "u00", &loc) && loc == 3 &&
+              isaac_glc_loc_get(7u, 1u, "u", &loc) && loc == 11,
+              "perf glc: single-pass loc cache distinguishes prefixes and kinds");
+        check(isaac_glc_loc_get(7u, 0u, max47, &loc) && loc == 47 &&
+              !isaac_glc_loc_get(7u, 0u, over48, &loc) && !isaac_glc_loc_get(7u, 0u, NULL, &loc),
+              "perf glc: 47-byte name cached, >=48-byte and NULL safely miss");
+        isaac_glc_loc_put(7u, 0u, "u0", 22);
+        check(isaac_glc_loc_get(7u, 0u, "u0", &loc) && loc == 22,
+              "perf glc: overwrite updates existing entry");
+        isaac_glc_loc_flush(7u);
+        check(!isaac_glc_loc_get(7u, 0u, "u", &loc), "perf glc: flush clears program locations");
+    }
+
+    /* 3. Fastpath: std::map<u32>::find (0x00a12280) */
+    {
+        extern uint32_t isaac_guest_alloc(uint32_t n);
+        extern void     isaac_guest_free(uint32_t p);
+        extern uint32_t isaac_fast_rbtree_find_u32(uint32_t self_va, uint32_t key_ptr_va);
+        uint32_t arena = isaac_guest_alloc(512u);
+        memset(isaac_g(arena), 0, 512u);
+        uint32_t map_va = arena, key_va = arena + 16u;
+        uint32_t sent = arena + 32u, n1 = arena + 64u, n2 = arena + 96u, n3 = arena + 128u;
+        /* sentinel: isnil=1, parent=root */
+        isaac_w32(map_va, sent);
+        isaac_w32(sent + 4u, sent);
+        *(uint8_t *)isaac_g(sent + 0xdu) = 1u;
+        isaac_w32(key_va, 100u);
+        check(isaac_fast_rbtree_find_u32(map_va, key_va) == sent,
+              "perf rbtree: empty tree returns sentinel");
+        /* 3-node BST: n2(0x80000000) root, left=n1(10), right=n3(0xffffffff) */
+        isaac_w32(sent + 4u, n2);
+        isaac_w32(n2 + 0u, n1); isaac_w32(n2 + 8u, n3); isaac_w32(n2 + 0x10u, 0x80000000u);
+        isaac_w32(n1 + 0u, sent); isaac_w32(n1 + 8u, sent); isaac_w32(n1 + 0x10u, 10u);
+        isaac_w32(n3 + 0u, sent); isaac_w32(n3 + 8u, sent); isaac_w32(n3 + 0x10u, 0xffffffffu);
+        isaac_w32(key_va, 10u);
+        uint32_t r1 = isaac_fast_rbtree_find_u32(map_va, key_va);
+        isaac_w32(key_va, 0x80000000u);
+        uint32_t r2 = isaac_fast_rbtree_find_u32(map_va, key_va);
+        isaac_w32(key_va, 0xffffffffu);
+        uint32_t r3 = isaac_fast_rbtree_find_u32(map_va, key_va);
+        isaac_w32(key_va, 11u);
+        uint32_t rmiss = isaac_fast_rbtree_find_u32(map_va, key_va);
+        check(r1 == n1 && r2 == n2 && r3 == n3 && rmiss == sent,
+              "perf rbtree: hits unsigned keys (10, 0x80000000, 0xffffffff) and misses return sentinel");
+        /* cyclic tree guard: n1->left = n2 -> must return 0 (fallback to lifted) */
+        isaac_w32(n1 + 0u, n2);
+        isaac_w32(key_va, 5u);
+        check(isaac_fast_rbtree_find_u32(map_va, key_va) == 0u,
+              "perf rbtree: cyclic tree safely rejects (returns 0)");
+        isaac_guest_free(arena);
+    }
+
+    /* 4. Fastpath: stb_vorbis codebook_decode_deinterleave_repeat (0x00aa2580) */
+    {
+        extern uint32_t isaac_guest_alloc(uint32_t n);
+        extern void     isaac_guest_free(uint32_t p);
+        extern int      isaac_fast_aa2580_decode(uint32_t f_va, uint32_t c_va, uint32_t outputs_va,
+                                                 uint32_t c_inter_p, uint32_t p_inter_p,
+                                                 int32_t len, int32_t *total_decode_io);
+        extern void    *isaac_fast_aa2580_snap(uint32_t f_va, uint32_t outputs_va, uint32_t c_inter_p,
+                                               uint32_t p_inter_p, int32_t len);
+        extern void     isaac_fast_aa2580_restore(const void *vp);
+        extern int      isaac_fast_aa2580_equal(const void *vp);
+        uint32_t mem = isaac_guest_alloc(8192u);
+        memset(isaac_g(mem), 0, 8192u);
+        uint32_t f_va = mem;
+        uint32_t c_va = mem + 0x600u;
+        uint32_t cwlen_va = mem + 0x1000u;
+        uint32_t mult_va = mem + 0x1040u;
+        uint32_t outs_va = mem + 0x1100u;
+        uint32_t out0_va = mem + 0x1200u;
+        uint32_t out1_va = mem + 0x1300u;
+        uint32_t stream_va = mem + 0x1400u;
+        uint32_t cip_va = mem + 0x1500u;
+        uint32_t pip_va = mem + 0x1504u;
+        /* Codebook: dims=3, entries=2, 1-bit codes: bit 0 -> entry 0, bit 1 -> entry 1 */
+        isaac_w32(c_va + 0x00u, 3u);
+        isaac_w32(c_va + 0x04u, 2u);
+        isaac_w32(c_va + 0x08u, cwlen_va);
+        *(uint8_t *)isaac_g(c_va + 0x15u) = 1u; /* lookup_type */
+        *(uint8_t *)isaac_g(c_va + 0x16u) = 0u; /* sequence_p = 0 */
+        isaac_w32(c_va + 0x1cu, mult_va);
+        *(uint8_t *)isaac_g(cwlen_va + 0u) = 1u;
+        *(uint8_t *)isaac_g(cwlen_va + 1u) = 1u;
+        for (unsigned k = 0; k < 1024u; ++k) {
+            int16_t z = (int16_t)(k & 1u);
+            memcpy(isaac_g(c_va + 0x24u + k * 2u), &z, 2u);
+        }
+        const float mv[6] = { 1.0f, 2.0f, 3.0f, 10.0f, 20.0f, 30.0f };
+        memcpy(isaac_g(mult_va), mv, sizeof mv);
+        isaac_w32(outs_va, out0_va);
+        isaac_w32(outs_va + 4u, out1_va);
+        /* Stream: 8 bytes, first byte 0b00000010 -> bits 0, 1 (entry 0 then entry 1) */
+        *(uint8_t *)isaac_g(stream_va) = 0x02u;
+        isaac_w32(f_va + 0x20u, stream_va);
+        isaac_w32(f_va + 0x28u, stream_va + 8u);
+        *(uint8_t *)isaac_g(f_va + 0x570u) = 8u; /* bytes_in_seg */
+        isaac_w32(f_va + 0x580u, 0u);
+        isaac_w32(f_va + 0x584u, 0u);
+        isaac_w32(cip_va, 0u);
+        isaac_w32(pip_va, 0u);
+        void *sn = isaac_fast_aa2580_snap(f_va, outs_va, cip_va, pip_va, 8);
+        int32_t rem = 6;
+        int ok1 = isaac_fast_aa2580_decode(f_va, c_va, outs_va, cip_va, pip_va, 8, &rem);
+        float o0[4], o1[4];
+        memcpy(o0, isaac_g(out0_va), sizeof o0);
+        memcpy(o1, isaac_g(out1_va), sizeof o1);
+        /* Entry 0 {1,2,3} -> o0[0]=1, o1[0]=2, o0[1]=3 (c_inter=1, p_inter=1);
+         * Entry 1 {10,20,30} -> o1[1]=10, o0[2]=20, o1[2]=30 (c_inter=0, p_inter=3) */
+        check(ok1 == 1 && rem == 0 && isaac_r32(cip_va) == 0u && isaac_r32(pip_va) == 3u &&
+              o0[0] == 1.0f && o1[0] == 2.0f && o0[1] == 3.0f &&
+              o1[1] == 10.0f && o0[2] == 20.0f && o1[2] == 30.0f,
+              "perf aa2580: sequence_p=0 dims=3 decodes and deinterleaves across channels");
+        check(sn && !isaac_fast_aa2580_equal(sn), "perf aa2580: snap detects state change");
+        isaac_fast_aa2580_restore(sn);
+        check(isaac_fast_aa2580_equal(sn), "perf aa2580: restore returns exact pre-call state");
+        /* sequence_p = 1: entry 0 {1,2,3} -> cumulative {1, 3, 6}; entry 1 {10,20,30} -> {10, 30, 60} */
+        *(uint8_t *)isaac_g(c_va + 0x16u) = 1u;
+        rem = 6;
+        int ok2 = isaac_fast_aa2580_decode(f_va, c_va, outs_va, cip_va, pip_va, 8, &rem);
+        memcpy(o0, isaac_g(out0_va), sizeof o0);
+        memcpy(o1, isaac_g(out1_va), sizeof o1);
+        check(ok2 == 1 && rem == 0 && o0[0] == 1.0f && o1[0] == 3.0f && o0[1] == 6.0f &&
+              o1[1] == 10.0f && o0[2] == 30.0f && o1[2] == 60.0f,
+              "perf aa2580: sequence_p=1 accumulates running sums identically");
+        /* bytes_in_seg < 4 stops cleanly without modifying valid_bits=0 */
+        isaac_fast_aa2580_restore(sn);
+        *(uint8_t *)isaac_g(f_va + 0x570u) = 2u;
+        rem = 6;
+        int ok3 = isaac_fast_aa2580_decode(f_va, c_va, outs_va, cip_va, pip_va, 8, &rem);
+        check(ok3 == 0 && rem == 6 && isaac_r32(f_va + 0x584u) == 0u,
+              "perf aa2580: segment boundary (bytes_in_seg < 4) falls back cleanly");
+        free(sn);
+
+        /* File-backed ArchivedFile path (stream == 0, vtable[+0x14] == 0x00a69510) */
+        {
+            uint32_t af_mem = isaac_guest_alloc(0x1000u);
+            memset(isaac_g(af_mem), 0, 0x1000u);
+            uint32_t af_va = af_mem;
+            uint32_t vt_va = af_mem + 0xd00u;
+            isaac_w32(vt_va + 0x14u, 0x00a69510u);
+            isaac_w32(af_va, vt_va);
+            isaac_w32(af_va + 0x18u, 100u);        /* stream_pos */
+            isaac_w32(af_va + 0xc1cu, 4u);         /* window pos */
+            isaac_w32(af_va + 0xc20u, 16u);        /* window fill */
+            memcpy(isaac_g(af_va + 0x81cu + 4u), isaac_g(stream_va), 8u);
+            isaac_w32(f_va + 0x14u, af_va);
+            isaac_w32(f_va + 0x20u, 0u);           /* stream == 0 -> file-backed */
+            *(uint8_t *)isaac_g(f_va + 0x570u) = 8u;
+            isaac_w32(f_va + 0x580u, 0u);
+            isaac_w32(f_va + 0x584u, 0u);
+            isaac_w32(f_va + 0x588u, 0u);
+            isaac_w32(cip_va, 0u);
+            isaac_w32(pip_va, 0u);
+            memset(isaac_g(out0_va), 0, 32u);
+            memset(isaac_g(out1_va), 0, 32u);
+            *(uint8_t *)isaac_g(c_va + 0x16u) = 0u;
+            void *sn2 = isaac_fast_aa2580_snap(f_va, outs_va, cip_va, pip_va, 8);
+            rem = 6;
+            int ok4 = isaac_fast_aa2580_decode(f_va, c_va, outs_va, cip_va, pip_va, 8, &rem);
+            memcpy(o0, isaac_g(out0_va), sizeof o0);
+            memcpy(o1, isaac_g(out1_va), sizeof o1);
+            check(ok4 == 1 && rem == 0 && isaac_r32(af_va + 0xc1cu) == 8u &&
+                  isaac_r32(af_va + 0x18u) == 104u &&
+                  o0[0] == 1.0f && o1[0] == 2.0f && o0[1] == 3.0f &&
+                  o1[1] == 10.0f && o0[2] == 20.0f && o1[2] == 30.0f,
+                  "perf aa2580: file-backed ArchivedFile window decodes and advances pos/spos");
+            check(sn2 && !isaac_fast_aa2580_equal(sn2),
+                  "perf aa2580: ArchivedFile snap detects window pos change");
+            isaac_fast_aa2580_restore(sn2);
+            check(isaac_fast_aa2580_equal(sn2) && isaac_r32(af_va + 0xc1cu) == 4u &&
+                  isaac_r32(af_va + 0x18u) == 100u,
+                  "perf aa2580: ArchivedFile restore restores exact window pos/spos");
+            /* Window near refill (fill - pos < 4) stops cleanly */
+            isaac_w32(af_va + 0xc1cu, 14u);
+            rem = 6;
+            int ok5 = isaac_fast_aa2580_decode(f_va, c_va, outs_va, cip_va, pip_va, 8, &rem);
+            check(ok5 == 0 && rem == 6 && isaac_r32(af_va + 0xc1cu) == 14u,
+                  "perf aa2580: ArchivedFile window boundary (< 4 bytes) falls back cleanly");
+            free(sn2);
+            isaac_guest_free(af_mem);
+        }
+        isaac_guest_free(mem);
+    }
+}
+
 int main(int argc, char **argv) {
     test_render_gate();
     test_input_edges();
@@ -1226,7 +2023,10 @@ int main(int argc, char **argv) {
     test_gl_rgb_widen();
     test_img_keep();
     test_lazy_sound();
+    test_lazy_detach();
     test_eh();
+    test_gamestate_guard();
+    test_perf_optimizations();
     printf("--- isaac host layer selftest ---\n");
     if (argc > 1) load_image(argv[1]);
 
@@ -1255,6 +2055,9 @@ int main(int argc, char **argv) {
           "guest heap is above the image, so a .data overrun hits guest memory");
     check(ISAAC_GUARD_VA + ISAAC_GUARD_SIZE == ISAAC_HOST_BASE_VA,
           "the guard region abuts the host base with no gap");
+    { extern uint32_t isaac_fs_slot_cap(void);
+      check(isaac_fs_slot_cap() == 0u,
+            "r35 dynamic g_fs: zero host RAM allocated before first FS entry"); }
 
     /* 1. table shape: 622 static IAT imports + the dynamic (LoadLibrary/
      * GetProcAddress) exports the game resolves at runtime (RtlVerifyVersionInfo,
@@ -1499,7 +2302,7 @@ int main(int argc, char **argv) {
         extern uint32_t isaac_heap_free_blocks(void);
         extern uint64_t isaac_heap_live(void);
         enum { NBIG = 5 };
-        const uint32_t CH = 96u << 20;
+        const uint32_t CH = 48u << 20;
         const uint32_t arena_largest = isaac_heap_largest_free(), arena_blocks = isaac_heap_free_blocks();
         const uint64_t live0 = isaac_heap_live();
         uint32_t big[NBIG], above = 0, below = 0;
@@ -1514,9 +2317,9 @@ int main(int argc, char **argv) {
             memset(isaac_g(big[i]), 0xA0 + i, 64);
             memset(isaac_g(big[i] + CH - 64u), 0xB0 + i, 64);
         }
-        printf("      five 96 MiB blocks: %u in the arena, %u in %u overflow segment(s)\n",
+        printf("      five 48 MiB blocks: %u in the arena, %u in %u overflow segment(s)\n",
                below, above, isaac_heap_overflow_segments());
-        check(all, "five 96 MiB blocks are all served although the arena holds 384 MiB");
+        check(all, "five 48 MiB blocks are all served although the arena holds 96 MiB");
         check(above >= 2 && below >= 1 && isaac_heap_overflow_segments() == above,
               "the blocks the arena cannot hold come from overflow segments above the host base");
         check(guest, "an overflow block is guest memory to isaac_is_guest_va, first byte to last");
@@ -2675,6 +3478,9 @@ int main(int argc, char **argv) {
         /* _access on a seeded file and a missing one */
         static const uint8_t one[1] = {7};
         check(isaac_fs_seed("data/access_probe.txt", one, 1) == 1, "seed a file for _access");
+        { extern uint32_t isaac_fs_slot_cap(void);
+          check(isaac_fs_slot_cap() == 1024u,
+                "r35 dynamic g_fs: starts at 1024 slots instead of 65536 static .bss"); }
         const char *ap1 = "data/access_probe.txt", *ap2 = "data/no_such_file.txt";
         for (unsigned i = 0; ; ++i) { *(uint8_t *)isaac_g(sb + 0x200 + i) = (uint8_t)ap1[i]; if (!ap1[i]) break; }
         for (unsigned i = 0; ; ++i) { *(uint8_t *)isaac_g(sb + 0x240 + i) = (uint8_t)ap2[i]; if (!ap2[i]) break; }
@@ -3583,13 +4389,15 @@ int main(int argc, char **argv) {
         lua_setglobal(L, "G");
         lua_pushinteger(L, (lua_Integer)SELFTEST_LUA_NEST);
         lua_setglobal(L, "NESTVA");
+        lua_pushinteger(L, (lua_Integer)(ISAAC_HOST_BASE_VA + 0x40u));
+        lua_setglobal(L, "HOSTVA");
         static const char *script =
             "local r = {}\n"
             "r[1] = B.r32(G) == 0x11223344 and B.r8(G) == 0x44 and B.r16(G + 2) == 0x1122\n"
             "B.w32(G + 4, 0xCAFEF00D) B.wf32(G + 40, 1.5) B.w8(G + 44, true)\n"
             "r[2] = B.r32(G + 4) == 0xCAFEF00D and B.rf32(G + 40) == 1.5 and B.r8(G + 44) == 1 and B.i2f(B.f2i(0.25)) == 0.25\n"
             "r[3] = B.stdstr(G + 8) == 'short' and B.str(G + 8) == 'short' and B.str(G + 8, 3) == 'sho'\n"
-            "r[4] = not pcall(B.r32, 0x10) and not pcall(B.r32, 0x1c000040) and not pcall(B.w32, 0xFFFFFFF0, 1)\n"
+            "r[4] = not pcall(B.r32, 0x10) and not pcall(B.r32, HOSTVA) and not pcall(B.w32, 0xFFFFFFF0, 1)\n"
             "local f = B.cfn(function(a, b) return a + b, 'x' end)\n"
             "local a, b = f(2, 3)\n"
             "r[5] = a == 5 and b == 'x'\n"
@@ -3628,6 +4436,85 @@ int main(int argc, char **argv) {
         ok = luaL_loadstring(L, "B.gate({ id = 'all' }, true) return REPENTOGON.id") == LUA_OK && lua_pcall(L, 0, 1, 0) == LUA_OK;
         check(ok && lua_isstring(L, -1), "rgon gate: true lets every chunk in");
         lua_settop(L, 0);
+
+        /* perf: B.vec_at, B.hook_filter, B.hook_post_if_kept */
+        {
+            extern int isaac_rgon_hook_pre(int slot, CpuState *restrict s, void *f);
+            extern void isaac_rgon_hook_post(int slot, CpuState *restrict s, void *f);
+            extern void isaac_rgon_on_close(lua_State *L);
+            float vf[2] = { 3.5f, -7.25f };
+            memcpy(isaac_g(g + 64u), vf, 8u);
+            static const char *perf_rgon =
+                "local vmt = {}\n"
+                "local v = B.vec_at(vmt, G + 64, 0x00401000)\n"
+                "local vu = B.ud(v)\n"
+                "local ok1 = type(v) == 'userdata' and B.r32(vu) == 0x00401000 and B.r32(vu + 4) == vu + 8 and B.rf32(vu + 8) == 3.5 and B.rf32(vu + 12) == -7.25\n"
+                "__rgon_pre_n, __rgon_post_n = 0, 0\n"
+                "B.hook(190, function(ecx) __rgon_pre_n = __rgon_pre_n + 1 if B.r32(ecx + 0x2c) == 77 then return 'kept' end end,\n"
+                "            function(ecx, esp, eax, k) __rgon_post_n = __rgon_post_n + 1 end)\n"
+                "B.hook_post_if_kept(190, true)\n"
+                "B.hook_filter(190, 0x2c, false, { [42] = true, [77] = true, [5000] = true })\n"
+                "return ok1\n";
+            ok = luaL_loadstring(L, perf_rgon) == LUA_OK && lua_pcall(L, 0, 1, 0) == LUA_OK;
+            check(ok && lua_toboolean(L, -1), "rgon perf: B.vec_at builds UserdataValue<Vector> directly");
+            lua_settop(L, 0);
+            /* Exercise isaac_rgon_hook_pre + isaac_rgon_hook_post across:
+             * (a) non-matching param (99): filtered in C -> pre=0, post=0
+             * (b) matching param (42) returning nil: pre=1, post skipped via post_if_kept -> post=0
+             * (c) matching param (77) returning 'kept': pre=2, post=1
+             * (d) matching overflow param (>2048: 5000) returning nil: pre=3, post=1 */
+            CpuState hc; memset(&hc, 0, sizeof hc);
+            hc.ESP = ISAAC_STACK_TOP_VA - 0x2000u; hc.ECX = g;
+            uint32_t hframe[4];
+            isaac_w32(g + 0x2cu, 99u);
+            isaac_rgon_hook_pre(190, &hc, hframe); isaac_rgon_hook_post(190, &hc, hframe);
+            isaac_w32(g + 0x2cu, 42u);
+            isaac_rgon_hook_pre(190, &hc, hframe); isaac_rgon_hook_post(190, &hc, hframe);
+            isaac_w32(g + 0x2cu, 77u);
+            isaac_rgon_hook_pre(190, &hc, hframe); isaac_rgon_hook_post(190, &hc, hframe);
+            isaac_w32(g + 0x2cu, 5000u);
+            isaac_rgon_hook_pre(190, &hc, hframe); isaac_rgon_hook_post(190, &hc, hframe);
+            ok = luaL_dostring(L, "return __rgon_pre_n == 3 and __rgon_post_n == 1") == LUA_OK;
+            check(ok && lua_toboolean(L, -1),
+                  "rgon perf: C-side hook_filter skips non-matches and hook_post_if_kept skips nil-kept post");
+            lua_settop(L, 0);
+            /* Wildcard filter lets 99 through */
+            ok = luaL_dostring(L, "B.hook_filter(190, 0x2c, true, nil)") == LUA_OK;
+            isaac_w32(g + 0x2cu, 99u);
+            isaac_rgon_hook_pre(190, &hc, hframe); isaac_rgon_hook_post(190, &hc, hframe);
+            ok = ok && luaL_dostring(L, "return __rgon_pre_n == 4 and __rgon_post_n == 1") == LUA_OK;
+            check(ok && lua_toboolean(L, -1), "rgon perf: wildcard hook_filter passes all params through");
+            lua_settop(L, 0);
+            ok = luaL_dostring(L, "B.hook_filter(190, nil) B.hook_post_if_kept(190, false) B.hook(190, nil, nil)") == LUA_OK;
+            check(ok, "rgon perf: hook_filter / hook_post_if_kept disable and cleanup cleanly");
+            isaac_rgon_on_close(L);
+        }
+        /* perf: isaac_lua_newindex_fast */
+        {
+            extern int isaac_lua_newindex_fast(lua_State *L);
+            extern int isaac_lua_keys_ready(lua_State *L);
+            extern void isaac_lua_keys_init(lua_State *L);
+            if (!isaac_lua_keys_ready(L)) isaac_lua_keys_init(L);
+            int ok_ni = luaL_dostring(L,
+                "__ni_set = function() end\n"
+                "local base = { __propset = { PBase = __ni_set } }\n"
+                "local mt = { __propset = { PSub = __ni_set }, __parent = base }\n"
+                "__ni_obj = setmetatable({}, mt)\n") == LUA_OK;
+            lua_settop(L, 0);
+            lua_getglobal(L, "__ni_obj"); lua_pushliteral(L, "PBase"); lua_pushinteger(L, 9);
+            int f1 = isaac_lua_newindex_fast(L);
+            lua_getglobal(L, "__ni_set");
+            int eq1 = f1 == 1 && lua_rawequal(L, -1, -2);
+            lua_settop(L, 0);
+            lua_getglobal(L, "__ni_obj"); lua_pushliteral(L, "Missing"); lua_pushinteger(L, 9);
+            int f2 = isaac_lua_newindex_fast(L);
+            lua_settop(L, 0);
+            check(ok_ni && eq1 && f2 == 0,
+                  "perf lua_gcstate: isaac_lua_newindex_fast resolves inherited __propset and misses cleanly");
+            luaL_dostring(L, "__ni_set = nil __ni_obj = nil __rgon_pre_n = nil __rgon_post_n = nil");
+            lua_settop(L, 0);
+        }
+
         luaL_dostring(L, "B = nil G = nil NESTVA = nil B = nil setmetatable(_G, nil)");
         lua_settop(L, 0);
         isaac_guest_free(g);
@@ -3998,6 +4885,50 @@ int main(int argc, char **argv) {
                   && isaac_lua_getclass_native(L, 2, key, 1, &ud) == 1 && ud == isaac_va(lua_touserdata(L, 2)),
                   "class check: a negative index is left to the game; the plain index of the same object is answered");
             luaL_dostring(L, "__gcl_fake = nil");
+
+            /* Wave 2: class-check cache hit + explicit invalidation & static __index fast path */
+            {
+                extern void isaac_lua_cache_invalidate(void);
+                extern int isaac_lua_index_static_fast(lua_State *L, lua_CFunction *getter_fn, void **getter_uv0);
+                GCL_OBJ("__gcl_d2");
+                check(GCL_YES(0) && GCL_YES(0), "class check cache: repeated positive check hits cleanly");
+                luaL_dostring(L, "__gcl_d2.__parent = __gcl_plain");
+                isaac_lua_cache_invalidate();
+                check(GCL_NO(key, 0), "class check cache: invalidate reflects __parent mutation");
+                luaL_dostring(L, "__gcl_d2.__parent = __gcl_d");
+                isaac_lua_cache_invalidate();
+                check(GCL_YES(0), "class check cache: re-matches after restoring __parent");
+
+                /* static __index (0x0085c810): returns non-cfunction values directly, getters, parent, nil */
+                lua_settop(L, 0);
+                lua_pushcfunction(L, selftest_ix_getter);
+                lua_setglobal(L, "__six_getter");
+                luaL_dostring(L,
+                    "local base = { BaseVal = 42, __propget = { BaseGet = __six_getter } }\n"
+                    "local mt = { ConstNum = 99, __propget = { OwnGet = __six_getter }, __parent = base }\n"
+                    "__six_obj = setmetatable({}, mt)");
+                lua_getglobal(L, "__six_obj");
+                lua_pushliteral(L, "ConstNum");
+                int k1 = isaac_lua_index_static_fast(L, NULL, NULL);
+                int ok_v1 = (k1 == 0 && lua_isinteger(L, -1) && lua_tointeger(L, -1) == 99);
+                lua_pop(L, 2);
+                lua_pushliteral(L, "BaseVal");
+                int k2 = isaac_lua_index_static_fast(L, NULL, NULL);
+                int ok_v2 = (k2 == 0 && lua_isinteger(L, -1) && lua_tointeger(L, -1) == 42);
+                lua_pop(L, 2);
+                lua_pushliteral(L, "OwnGet");
+                lua_CFunction gfn = NULL;
+                int k3 = isaac_lua_index_static_fast(L, &gfn, NULL);
+                int ok_v3 = (k3 == 1 && gfn == selftest_ix_getter);
+                lua_pop(L, 2);
+                lua_pushliteral(L, "MissingKey");
+                int k4 = isaac_lua_index_static_fast(L, NULL, NULL);
+                int ok_v4 = (k4 == 2 && lua_isnil(L, -1));
+                lua_settop(L, 0);
+                luaL_dostring(L, "__six_obj, __six_getter = nil");
+                check(ok_v1 && ok_v2 && ok_v3 && ok_v4,
+                      "static __index fast (0x0085c810): direct non-cfunction, parent walk, __propget getter, and nil");
+            }
 
             /* the entry the lifted callers reach: registers and stack in, EAX and a plain ret out */
             CpuState gc;
@@ -4392,9 +5323,149 @@ int main(int argc, char **argv) {
               "gc: with pct 0 a step with little garbage is made as asked");
         luaL_dostring(L, "__gc_live = nil");
         lua_gc(L, LUA_GCSETPAUSE, 200);                    /* set_pct(25) made it 125 */
-        isaac_lua_gc_set_budget(2.0);
+        isaac_lua_gc_set_budget(1.4);
         lua_gc(L, LUA_GCRESTART, 0);
         lua_settop(L, 0);
+    }
+
+    /* Release 33: odd-frame Lua GC deferral, wrapped EndClass __index cache
+     * (g_lb_ec_cache), and small-object Lua slab allocator. */
+    {
+        extern int isaac_lua_gc(lua_State *L, int what, int data);
+        extern void isaac_lua_gc_set_pct(int pct);
+        extern void isaac_lua_gc_set_budget(double ms);
+        extern int isaac_lua_gc_last_step(void);
+        extern int isaac_lua_gc_last_slices(void);
+        extern uint32_t isaac_lua_gc_heavy_deferred(void);
+        extern int isaac_lua_gc_paused(lua_State *L);
+        extern void isaac_lua_native_set_mode(int mode);
+        extern uint32_t isaac_lua_ec_cache_hits(void);
+        extern void isaac_lua_slab_counts(uint32_t out[3]);
+
+        /* 1. Odd-frame Lua GC deferral */
+        lua_gc(L, LUA_GCSTOP, 0);
+        isaac_lua_gc_set_budget(1e9);
+        luaL_dostring(L, "__r33_live = {} for i = 1, 2000 do __r33_live[i] = { i } end");
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        isaac_lua_gc_set_pct(25);
+        isaac_render_gate_reset();
+        isaac_lua_gc(L, LUA_GCSTEP, 10000); /* establish base_kb */
+        /* Put render gate into next_is_heavy() == 1 (after drawn odd frame) */
+        isaac_render_gate_resumed(0.0);
+        isaac_render_gate_decide_input(4.0, 1, 10u, 0);
+        isaac_render_gate_presenting(7.0);
+        isaac_render_gate_resumed(16.0);
+        isaac_render_gate_decide_input(20.0, 1, 11u, 0);
+        isaac_render_gate_presenting(23.0);
+        isaac_render_gate_resumed(32.0);
+        isaac_render_gate_decide_input(33.0, 1, 11u, 0);
+        check(isaac_render_gate_next_is_heavy() == 1, "r33 gc: render gate signals upcoming heavy tick");
+        /* Allocate >25% but <50% garbage (past 1x room, under 2x room) */
+        uint32_t gc0[4];
+        extern void isaac_lua_gc_counts(uint32_t out[4]);
+        extern int isaac_lua_gc_room(int base_kb, int pct);
+        isaac_lua_gc_counts(gc0);
+        const int r33_base = (int)gc0[3], r33_room = isaac_lua_gc_room(r33_base, 25);
+        int it = 0;
+        while (lua_gc(L, LUA_GCCOUNT, 0) - r33_base < r33_room * 120 / 100 && it++ < 50000)
+            luaL_dostring(L, "for i = 1, 50 do local t = { i } end");
+        const uint32_t hd0 = isaac_lua_gc_heavy_deferred();
+        int rd = isaac_lua_gc(L, LUA_GCSTEP, 10000);
+        check(rd == 0 && isaac_lua_gc_heavy_deferred() == hd0 + 1u &&
+              isaac_lua_gc_last_step() == 0 && isaac_lua_gc_last_slices() == 0,
+              "r33 gc: normal GC step defers cleanly before heavy even tick");
+        /* Next tick -> light odd frame upcoming -> GC runs! */
+        isaac_render_gate_resumed(48.0);
+        isaac_render_gate_decide_input(52.0, 1, 12u, 0);
+        check(isaac_render_gate_next_is_heavy() == 0, "r33 gc: tick frame signals upcoming light odd frame");
+        isaac_lua_gc(L, LUA_GCSTEP, 10000);
+        check(isaac_lua_gc_last_step() >= 64 && isaac_lua_gc_last_slices() >= 1,
+              "r33 gc: deferred GC runs on the light odd frame");
+        /* Push heap past 2x room while next_is_heavy()==1: must NOT defer (emergency safety) */
+        isaac_render_gate_presenting(55.0);
+        isaac_render_gate_resumed(64.0);
+        isaac_render_gate_decide_input(65.0, 1, 12u, 0);
+        check(isaac_render_gate_next_is_heavy() == 1, "r33 gc: back in heavy-upcoming state");
+        it = 0;
+        while (lua_gc(L, LUA_GCCOUNT, 0) - r33_base < r33_room * 220 / 100 && it++ < 100000)
+            luaL_dostring(L, "for i = 1, 50 do local t = { i, i } end");
+        const uint32_t hd1 = isaac_lua_gc_heavy_deferred();
+        isaac_lua_gc(L, LUA_GCSTEP, 10000);
+        check(isaac_lua_gc_heavy_deferred() == hd1 && isaac_lua_gc_last_step() == 10000,
+              "r33 gc: over-2x heap growth bypasses heavy-frame deferral");
+        isaac_render_gate_reset();
+        luaL_dostring(L, "__r33_live = nil");
+        isaac_lua_gc_set_pct(0);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        lua_gc(L, LUA_GCSETPAUSE, 200);
+        isaac_lua_gc_set_budget(1.4);
+        lua_gc(L, LUA_GCRESTART, 0);
+        lua_settop(L, 0);
+
+        /* 2. Wrapped EndClass __index cache (g_lb_ec_cache) mimics REPENTOGON */
+        isaac_lua_native_set_mode(1);
+        lua_pushcfunction(L, selftest_ix_cf);      lua_setglobal(L, "__r33_cf");
+        lua_pushcfunction(L, selftest_ix_getter);  lua_setglobal(L, "__r33_get1");
+        lua_pushcfunction(L, selftest_ix_getter2); lua_setglobal(L, "__r33_get2");
+        lua_newtable(L);
+        lua_pushinteger(L, 123); lua_setfield(L, -2, "NmVal");
+        lua_pushvalue(L, -1);    lua_setglobal(L, "__r33_nm");
+        lua_pushcclosure(L, selftest_ec_index_helper, 1);
+        lua_setglobal(L, "__r33_ec");
+        luaL_dostring(L,
+            "__r33_parent = { ParentMethod = __r33_cf, __propget = { ParentProp = __r33_get1 } }\n"
+            "__r33_mt = { __parent = __r33_parent, __propget = {} }\n"
+            "__r33_mt.__index = function(self, k)\n"
+            "  if k == 'RgonOnly' then return 777 end\n"
+            "  return __r33_ec(self, k)\n"
+            "end\n");
+        lua_newuserdata(L, 8);
+        lua_getglobal(L, "__r33_mt");
+        lua_setmetatable(L, -2);
+        lua_setglobal(L, "__r33_u");
+        /* Cold pass: populates g_lb_ec_cache despite Lua wrapper mt.__index != ec */
+        luaL_dostring(L, "return __r33_u.RgonOnly, __r33_u.NmVal, (__r33_u.ParentMethod == __r33_cf), __r33_u.ParentProp");
+        check(lua_tointeger(L, -4) == 777 && lua_tointeger(L, -3) == 123 &&
+              lua_toboolean(L, -2) == 1 && strcmp(lua_tostring(L, -1), "got") == 0,
+              "r33 ec_cache: cold lookup through REPENTOGON-style Lua wrapper returns exact values");
+        lua_settop(L, 0);
+        /* Warm pass: must hit g_lb_ec_cache for all 3 EndClass/parent/getter keys without bypassing RgonOnly */
+        const uint32_t h0 = isaac_lua_ec_cache_hits();
+        luaL_dostring(L, "return __r33_u.RgonOnly, __r33_u.NmVal, (__r33_u.ParentMethod == __r33_cf), __r33_u.ParentProp");
+        const uint32_t h1 = isaac_lua_ec_cache_hits();
+        check(h1 >= h0 + 3u && lua_tointeger(L, -4) == 777 && lua_tointeger(L, -3) == 123 &&
+              lua_toboolean(L, -2) == 1 && strcmp(lua_tostring(L, -1), "got") == 0,
+              "r33 ec_cache: warm lookup hits g_lb_ec_cache for nm/parent/propget while preserving outer wrapper");
+        lua_settop(L, 0);
+        /* Mutation invalidation on nm, parent.__propget, and parent */
+        luaL_dostring(L, "__r33_nm.NmVal = 456 __r33_parent.__propget.ParentProp = __r33_get2 __r33_parent.ParentMethod = __r33_get2");
+        luaL_dostring(L, "return __r33_u.RgonOnly, __r33_u.NmVal, (__r33_u.ParentMethod == __r33_get2), __r33_u.ParentProp");
+        check(lua_tointeger(L, -4) == 777 && lua_tointeger(L, -3) == 456 &&
+              lua_toboolean(L, -2) == 1 && strcmp(lua_tostring(L, -1), "got2") == 0,
+              "r33 ec_cache: mutating monitored nm/parent/__propget immediately invalidates cache");
+        lua_settop(L, 0);
+        luaL_dostring(L, "__r33_u, __r33_mt, __r33_parent, __r33_nm, __r33_ec, __r33_cf, __r33_get1, __r33_get2 = nil");
+
+        /* 3. Small-object Lua slab allocator: churn + cross-class realloc data integrity */
+        uint32_t sc0[3], sc1[3];
+        isaac_lua_slab_counts(sc0);
+        luaL_dostring(L,
+            "local ok = true\n"
+            "for round = 1, 200 do\n"
+            "  local t = {}\n"
+            "  for j = 1, 20 do t[j] = round * 31 + j end\n"
+            "  for j = 1, 20 do if t[j] ~= round * 31 + j then ok = false end end\n"
+            "end\n"
+            "return ok");
+        int realloc_ok = lua_toboolean(L, -1);
+        lua_settop(L, 0);
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        luaL_dostring(L, "local s = 0 for i = 1, 300 do local t = { i, i+1 } s = s + t[1] end return s");
+        lua_Integer sum_ok = lua_tointeger(L, -1);
+        lua_settop(L, 0);
+        isaac_lua_slab_counts(sc1);
+        check(realloc_ok && sum_ok == 45150 && sc1[0] > sc0[0],
+              "r33 lua slab: small-object reuse hits slab and preserves cross-class realloc contents");
     }
 
     tl = isaac_lua_trampolines_used();
@@ -4403,6 +5474,12 @@ int main(int argc, char **argv) {
     imp_lua5_3_3r__lua_close(&lc);
     check(tl == 5 && isaac_lua_trampolines_used() == tl,   /* round 114: the __gc of the native-finalizer block is the fifth */
           "trampoline pool survives lua_close");
+    {
+        extern void isaac_lua_slab_counts(uint32_t out[3]);
+        uint32_t sc[3];
+        isaac_lua_slab_counts(sc);
+        check(sc[2] == 0u, "r33 lua slab: lua_close flushes all parked slab slots (zero leak)");
+    }
     isaac_guest_free(scratch);
     isaac_lua_report();
 #  undef LFRAME
@@ -5383,6 +6460,109 @@ int main(int argc, char **argv) {
                 check(isaac_fs_persisted() == p0 + 1, "and the persisted count rises");
                 FS_ATTR("./Documents/My Games/Binding of Isaac Repentance+/persistentgamedata1.dat"); imp_kernel32__DeleteFileA(&cpu);
                 check(cpu.EAX == 1u && g_unlink_calls == 1 && isaac_fs_unlinked() == u0 + 1, "DeleteFileA reaches the unlink hook");
+
+                /* Release 30: MoveFileExA unlinks old key and persists new key */
+                {
+                    const char *tmp_p = "./Documents/My Games/Binding of Isaac Repentance+/save.tmp";
+                    const char *dst_p = "./Documents/My Games/Binding of Isaac Repentance+/save.dat";
+                    uint32_t tbuf = dbuf + 0x500, db2 = dbuf + 0x580;
+                    memcpy(isaac_g(tbuf), tmp_p, strlen(tmp_p) + 1);
+                    memcpy(isaac_g(db2), dst_p, strlen(dst_p) + 1);
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, tbuf); isaac_w32(cpu.ESP + 8, mbuf);
+                    imp_api_ms_win_crt_stdio__fopen(&cpu);
+                    uint32_t tfh = cpu.EAX;
+                    memcpy(isaac_g(sdata), "XYZ", 3);
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, sdata); isaac_w32(cpu.ESP + 8, 1);
+                    isaac_w32(cpu.ESP + 12, 3); isaac_w32(cpu.ESP + 16, tfh);
+                    imp_api_ms_win_crt_stdio__fwrite(&cpu);
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, tfh);
+                    imp_api_ms_win_crt_stdio__fclose(&cpu);
+                    int pc_before = g_persist_calls, uc_before = g_unlink_calls;
+                    g_persist_key[0] = 0; g_unlink_key[0] = 0; g_persist_len = 0;
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, tbuf); isaac_w32(cpu.ESP + 8, db2); isaac_w32(cpu.ESP + 12, 0);
+                    imp_kernel32__MoveFileExA(&cpu);
+                    check(cpu.EAX == 1u && g_unlink_calls == uc_before + 1 && strstr(g_unlink_key, "save.tmp") != NULL,
+                          "MoveFileExA unlinks the old key");
+                    check(g_persist_calls == pc_before + 1 && strstr(g_persist_key, "save.dat") != NULL &&
+                          g_persist_len == 3 && memcmp(g_persist_data, "XYZ", 3) == 0,
+                          "MoveFileExA persists the renamed file under the new key");
+                    FS_ATTR("./Documents/My Games/Binding of Isaac Repentance+/save.dat"); imp_kernel32__DeleteFileA(&cpu);
+                }
+
+                /* Release 30: HasModData / RemoveModData "//data/..." paths get "c:/isaac/"
+                 * drive prefix in isaac_fs_plain_path_arg so 0x00a17180 takes its direct-disk
+                 * _access() branch while "//mods/..." stays relative for the mount index. */
+                {
+                    extern void isaac_fs_plain_path_arg(CpuState *restrict cpu);
+                    extern int isaac_fs_exists_guest_path(uint32_t path_va);
+                    const char *mp = "//data/fiendfolio-reloaded/save1.dat";
+                    uint32_t mpva = dbuf + 0x500;
+                    memcpy(isaac_g(mpva), mp, strlen(mp) + 1);
+                    g_persist_key[0] = 0;
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, mpva); isaac_w32(cpu.ESP + 8, mbuf);
+                    imp_api_ms_win_crt_stdio__fopen(&cpu);
+                    uint32_t mfh = cpu.EAX;
+                    memcpy(isaac_g(sdata), "{}", 2);
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, sdata); isaac_w32(cpu.ESP + 8, 1);
+                    isaac_w32(cpu.ESP + 12, 2); isaac_w32(cpu.ESP + 16, mfh);
+                    imp_api_ms_win_crt_stdio__fwrite(&cpu);
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, mfh);
+                    imp_api_ms_win_crt_stdio__fclose(&cpu);
+                    check(strcmp(g_persist_key, "c:/isaac/data/fiendfolio-reloaded/save1.dat") == 0,
+                          "SaveModData //data/... path persists under c:/isaac/data/...");
+
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, mpva);
+                    isaac_fs_plain_path_arg(&cpu);
+                    uint32_t out_va = isaac_r32(cpu.ESP + 4);
+                    check(out_va != mpva && strcmp((const char *)isaac_g(out_va), "c:/isaac/data/fiendfolio-reloaded/save1.dat") == 0,
+                          "isaac_fs_plain_path_arg gives //data/... the c:/isaac/ drive prefix");
+                    check(isaac_fs_exists_guest_path(out_va) == 1,
+                          "rewritten //data/... path resolves to the saved mod file via _access");
+
+                    const char *mp_mix = "//Data\\MyMod//save2.dat";
+                    memcpy(isaac_g(mpva), mp_mix, strlen(mp_mix) + 1);
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, mpva);
+                    isaac_fs_plain_path_arg(&cpu);
+                    check(strcmp((const char *)isaac_g(isaac_r32(cpu.ESP + 4)), "c:/isaac/Data/MyMod/save2.dat") == 0,
+                          "isaac_fs_plain_path_arg handles mixed-case //Data\\\\... separators");
+
+                    const char *mod_p = "//mods/fiendfolio-reloaded//metadata.xml";
+                    memcpy(isaac_g(mpva), mod_p, strlen(mod_p) + 1);
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, mpva);
+                    isaac_fs_plain_path_arg(&cpu);
+                    check(strcmp((const char *)isaac_g(isaac_r32(cpu.ESP + 4)), "mods/fiendfolio-reloaded/metadata.xml") == 0,
+                          "isaac_fs_plain_path_arg keeps //mods/... relative for the mount index");
+
+                    const char *non_data = "//data_other/foo.xml";
+                    memcpy(isaac_g(mpva), non_data, strlen(non_data) + 1);
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, mpva);
+                    isaac_fs_plain_path_arg(&cpu);
+                    check(strcmp((const char *)isaac_g(isaac_r32(cpu.ESP + 4)), "data_other/foo.xml") == 0,
+                          "isaac_fs_plain_path_arg does not prefix non-data directory //data_other/...");
+
+                    memcpy(isaac_g(mpva), mp, strlen(mp) + 1);
+                    int uc_rem = g_unlink_calls;
+                    g_unlink_key[0] = 0;
+                    memset(&cpu, 0, sizeof cpu); cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000;
+                    isaac_w32(cpu.ESP, 0xDEADBEEF); isaac_w32(cpu.ESP + 4, mpva);
+                    imp_api_ms_win_crt_filesystem__remove(&cpu);
+                    check(cpu.EAX == 0u && g_unlink_calls == uc_rem + 1 &&
+                          strcmp(g_unlink_key, "c:/isaac/data/fiendfolio-reloaded/save1.dat") == 0 &&
+                          isaac_fs_exists_guest_path(out_va) == 0,
+                          "remove(//data/...) unlinks and deletes the mod save");
+                }
+
                 isaac_fs_set_persist_hooks(NULL, NULL);
                 *(uint8_t *)isaac_g(mbuf) = 'r'; *(uint8_t *)isaac_g(mbuf + 1) = 'b'; *(uint8_t *)isaac_g(mbuf + 2) = 0;   /* the tests below reopen with "rb" */
             }
@@ -5757,6 +6937,113 @@ int main(int argc, char **argv) {
                       "ranged: without a positional reader it is loaded whole as before");
                 RG_CALL(imp_api_ms_win_crt_stdio__fclose, rh, 0, 0, 0);
                 isaac_fs_set_lazy_reader(NULL);
+                /* ranged read-ahead buffer: sequential small reads on non-.wav coalesce into 64 KB fills,
+                 * .wav bypasses buffering (preserves mod.heads), and fclose frees the buffer */
+                {
+                    isaac_fs_set_lazy_preader(selftest_preader);
+#ifdef __EMSCRIPTEN__
+                    size_t rbuf_live0 = mallinfo().uordblks;
+#endif
+                    check(isaac_fs_seed_lazy_ranged("mods/ff/rooms/01.basement.stb", WIN_FILE_SIZE) == 1,
+                          "ranged-buf: seed 3 MB .stb ranged entry");
+                    RG_PATH("mods/ff/rooms/01.basement.stb"); RG_MODE("rb");
+                    RG_CALL(imp_api_ms_win_crt_stdio__fopen, pbuf, mbuf, 0, 0);
+                    rh = cpu.EAX;
+                    p0 = g_pread_calls;
+                    int seq_ok = (rh != 0);
+                    for (uint32_t k = 0; k < 100u; ++k) {
+                        RG_CALL(imp_api_ms_win_crt_stdio__fread, big, 1u, 4u, rh);
+                        seq_ok &= (cpu.EAX == 4u);
+                        for (uint32_t j = 0; j < 4u; ++j)
+                            seq_ok &= (*(uint8_t *)isaac_g(big + j) == win_byte(k * 4u + j));
+                    }
+                    check(seq_ok && g_pread_calls == p0 + 3u,
+                          "ranged-buf: 100 x 4B sequential .stb reads take 3 preads (2 probes + 1 64KB fill)");
+                    /* backwards seek inside buffered 64 KB window serves from RAM with 0 preads */
+                    RG_CALL(imp_api_ms_win_crt_stdio__fseek, rh, 100u, 0u, 0);
+                    RG_CALL(imp_api_ms_win_crt_stdio__fread, big, 1u, 8u, rh);
+                    int seek_ok = (cpu.EAX == 8u && g_pread_calls == p0 + 3u);
+                    for (uint32_t j = 0; j < 8u; ++j) seek_ok &= (*(uint8_t *)isaac_g(big + j) == win_byte(100u + j));
+                    check(seek_ok, "ranged-buf: seek inside 64 KB window hits buffer with 0 extra preads");
+                    /* read crossing the 64 KB buffer boundary refills accurately */
+                    RG_CALL(imp_api_ms_win_crt_stdio__fseek, rh, 65536u + 4u, 0u, 0);
+                    RG_CALL(imp_api_ms_win_crt_stdio__fread, big, 1u, 16u, rh);
+                    int cross_ok = (cpu.EAX == 16u && g_pread_calls == p0 + 4u);
+                    for (uint32_t j = 0; j < 16u; ++j) cross_ok &= (*(uint8_t *)isaac_g(big + j) == win_byte(65540u + j));
+                    check(cross_ok, "ranged-buf: cross-boundary read refills cleanly");
+                    RG_CALL(imp_api_ms_win_crt_stdio__fclose, rh, 0, 0, 0);
+#ifdef __EMSCRIPTEN__
+                    check(mallinfo().uordblks < rbuf_live0 + 65536u,
+                          "ranged-buf: fclose frees transient 64 KB read-ahead buffer");
+#endif
+                    /* .wav files bypass read-ahead so WAV header probes never read past mod.heads */
+                    check(isaac_fs_seed_lazy_ranged("mods/ff/sfx/test.wav", 4096u) == 1,
+                          "ranged-buf: seed ranged .wav entry");
+                    RG_PATH("mods/ff/sfx/test.wav"); RG_MODE("rb");
+                    RG_CALL(imp_api_ms_win_crt_stdio__fopen, pbuf, mbuf, 0, 0);
+                    rh = cpu.EAX;
+                    p0 = g_pread_calls;
+                    int wav_ok = (rh != 0);
+                    for (uint32_t k = 0; k < 5u; ++k) {
+                        RG_CALL(imp_api_ms_win_crt_stdio__fread, big, 1u, 8u, rh);
+                        wav_ok &= (cpu.EAX == 8u && *(uint8_t *)isaac_g(big) == win_byte(k * 8u));
+                    }
+                    check(wav_ok && g_pread_calls == p0 + 5u,
+                          "ranged-buf: .wav small reads pass through unbuffered (preserves mod.heads)");
+                    RG_CALL(imp_api_ms_win_crt_stdio__fclose, rh, 0, 0, 0);
+                    isaac_fs_set_lazy_preader(NULL);
+                }
+                /* Release 30 Wave 2 unit checks: loc L1 cache, heap tcache, 6a8120, roomdesc_init */
+                {
+                    /* glc_loc_get L1 pointer cache: mutable buffer detects in-place change, flush invalidates */
+                    isaac_glc_reset();
+                    char ubuf[32];
+                    strcpy(ubuf, "ColorizeIn");
+                    isaac_glc_loc_put(7u, 1u, ubuf, 11);
+                    isaac_glc_loc_put(7u, 1u, "Transform", 22);
+                    int32_t loc = -1;
+                    check(isaac_glc_loc_get(7u, 1u, ubuf, &loc) && loc == 11,
+                          "w2-glc: L1 ptr cache returns cached uniform location");
+                    strcpy(ubuf, "Transform");
+                    check(isaac_glc_loc_get(7u, 1u, ubuf, &loc) && loc == 22,
+                          "w2-glc: L1 ptr cache detects mutated non-.rdata buffer content");
+                    isaac_glc_loc_flush(7u);
+                    check(!isaac_glc_loc_get(7u, 1u, ubuf, &loc),
+                          "w2-glc: loc_flush invalidates L1 ptr cache");
+
+                    /* heap tcache: small alloc reuse + double-free guard + coalescing on census */
+                    uint32_t ta = isaac_guest_alloc(48u);
+                    uint32_t tb = isaac_guest_alloc(48u);
+                    check(ta != 0 && tb != 0 && ta != tb, "w2-heap: small allocs succeed");
+                    isaac_guest_free(tb);
+                    uint32_t tc = isaac_guest_alloc(48u);
+                    check(tc == tb, "w2-heap: tcache LIFO reuses freed small block");
+                    isaac_guest_free(tc);
+                    isaac_guest_free(tc); /* must be ignored as double free (not corrupt tcache) */
+                    isaac_guest_free(ta);
+                    uint32_t td = isaac_guest_alloc(48u);
+                    uint32_t te = isaac_guest_alloc(48u);
+                    check(td == ta && te == tb, "w2-heap: double-free did not duplicate tcache entry");
+                    isaac_guest_free(td);
+                    isaac_guest_free(te);
+
+                    /* 0x006a8120 exact floor+clamp incl. NaN */
+                    uint32_t rz = 0u;
+                    check(isaac_fast_6a8120(2.5f, &rz) && rz == 10280u, "w2-6a8120: 2.5 -> 10280");
+                    check(isaac_fast_6a8120(-50.0f, &rz) && rz == 10000u, "w2-6a8120: negative clamps to 10000");
+                    check(isaac_fast_6a8120(0.0f / 0.0f, &rz) && rz == 10000u, "w2-6a8120: NaN clamps to 10000");
+
+                    /* RoomDescriptor init loop preserves untouched padding bytes +0x19..+0x1b */
+                    uint32_t rbuf = isaac_guest_alloc(64u);
+                    memset(isaac_g(rbuf), 0xAA, 64u);
+                    check(isaac_fast_roomdesc_init(rbuf, 2u) == 1
+                          && isaac_r32(rbuf + 0x00u) == 0u && isaac_r32(rbuf + 0x10u) == 0x16a9de81u
+                          && isaac_r8(rbuf + 0x18u) == 0u && isaac_r8(rbuf + 0x19u) == 0xAAu
+                          && isaac_r32(rbuf + 0x1cu) == 0x16a9de81u
+                          && isaac_r32(rbuf + 0x3cu) == 0x16a9de81u,
+                          "w2-roomdesc: 32-byte init loop matches x86 stores byte-for-byte");
+                    isaac_guest_free(rbuf);
+                }
                 /* a directory wider than the old 2,048-entry listing cap is listed whole */
                 {
                     char wp[64];
@@ -6190,6 +7477,1104 @@ int main(int argc, char **argv) {
         check(isaac_r32(sb + 0x34) == 0, "~basic_streambuf frees the streambuf locale");
 #undef CALL_THIS
 #undef MS
+    }
+
+    /* Release 30 Wave 3 fastpaths + expanded tcache checks */
+    {
+        /* Expanded medium tcache (256 B payload -> class 272 B) reuses LIFO cleanly */
+        uint32_t m0 = isaac_guest_alloc(256u);
+        isaac_guest_free(m0);
+        uint32_t m1 = isaac_guest_alloc(256u);
+        check(m0 != 0u && m1 == m0, "wave3 expanded tcache reuses 256 B block LIFO");
+        isaac_guest_free(m1);
+
+        /* isaac_fast_vorbis_interleave: stereo clamp + exact bias trick */
+        uint32_t vbuf = isaac_guest_alloc(64u);
+        uint32_t vch0 = isaac_guest_alloc(32u);
+        uint32_t vch1 = isaac_guest_alloc(32u);
+        uint32_t vpp  = isaac_guest_alloc(16u);
+        float c0[4] = { 0.0f, 0.5f, 2.0f, -2.0f };
+        float c1[4] = { -0.5f, 0.25f, -1.5f, 1.5f };
+        memcpy(isaac_g(vch0), c0, sizeof c0);
+        memcpy(isaac_g(vch1), c1, sizeof c1);
+        isaac_w32(vpp, vch0);
+        isaac_w32(vpp + 4u, vch1);
+        int vok = isaac_fast_vorbis_interleave(2, vbuf, 2, vpp, 0, 4);
+        int16_t out[8];
+        memcpy(out, isaac_g(vbuf), sizeof out);
+        check(vok == 1 && out[0] == 0 && out[1] == -16384 && out[2] == 16384 && out[3] == 8192
+              && out[4] == 32767 && out[5] == -32768 && out[6] == -32768 && out[7] == 32767,
+              "wave3 vorbis_interleave matches stereo bias-trick and [-32768,32767] clamp");
+        /* channels=1, num_c=2 must decline to lifted downmixer */
+        check(isaac_fast_vorbis_interleave(1, vbuf, 2, vpp, 0, 4) == 0,
+              "wave3 vorbis_interleave declines downmix case to lifted");
+        isaac_guest_free(vbuf); isaac_guest_free(vch0); isaac_guest_free(vch1); isaac_guest_free(vpp);
+
+        /* isaac_fast_entity_quad_snap: axis-aligned snaps, rotated leaves untouched */
+        uint32_t qva = isaac_guest_alloc(64u);
+        float q1[8] = { 10.3f, 20.6f, 30.2f, 20.6f, 10.3f, 40.8f, 30.2f, 40.8f };
+        float s1 = 2.0f, s2 = 2.0f;
+        uint32_t s1b, s2b; memcpy(&s1b, &s1, 4); memcpy(&s2b, &s2, 4);
+        memcpy(isaac_g(qva), q1, sizeof q1);
+        isaac_fast_entity_quad_snap(qva, s1b, s2b);
+        float q1o[8]; memcpy(q1o, isaac_g(qva), sizeof q1o);
+        check(q1o[0] == 10.5f && q1o[4] == 10.5f && q1o[1] == 20.5f && q1o[3] == 20.5f
+              && q1o[2] == 30.0f && q1o[6] == 30.0f && q1o[5] == 41.0f && q1o[7] == 41.0f,
+              "wave3 entity_quad_snap rounds axis-aligned corners identically to roundf(v*s)/s");
+        float q2[8] = { 10.3f, 20.6f, 30.2f, 21.1f, 11.7f, 40.8f, 30.2f, 40.8f };
+        memcpy(isaac_g(qva), q2, sizeof q2);
+        isaac_fast_entity_quad_snap(qva, s1b, s2b);
+        check(memcmp(isaac_g(qva), q2, sizeof q2) == 0,
+              "wave3 entity_quad_snap leaves non-axis-aligned quad untouched");
+        isaac_guest_free(qva);
+
+        /* isaac_fast_anm2_render_layer_skip: disabled layer or out-of-range frame */
+        uint32_t lyr = isaac_guest_alloc(32u);
+        memset(isaac_g(lyr), 0, 32u);
+        check(isaac_fast_anm2_render_layer_skip(lyr, 0u, 0u) == 1,
+              "wave3 anm2_render_layer_skip skips disabled layer");
+        *(uint8_t *)isaac_g(lyr + 0xcu) = 1u;
+        isaac_w32(lyr + 8u, 5u);
+        check(isaac_fast_anm2_render_layer_skip(lyr, 5u, 0u) == 1
+              && isaac_fast_anm2_render_layer_skip(lyr, (uint32_t)-1, 0u) == 1,
+              "wave3 anm2_render_layer_skip skips out-of-range frame");
+        isaac_guest_free(lyr);
+    }
+
+    /* Release 31 Hog #3/#4/#5: SIMD128 audio/Vorbis parity, SmartPointer assign,
+     * 0x00a66e30 texture-map gen cache, and shim fastpath IC isolation. */
+    {
+        /* 1. isaac_audio_pcm_to_f32: stereo16 (unaligned + tail), mono16, 8-bit */
+        uint8_t raw[64];
+        int16_t s16_in[22] = {
+            -32768, 32767, -1, 0, 1, 16384, -16384, 12345, -23456, 32766, -32767,
+            4096, -4096, 8192, -8192, 512, -512, 7, -7, 30000, -30000, 256
+        };
+        memcpy(raw + 1, s16_in, sizeof s16_in); /* deliberate unaligned offset */
+        float c0[16], c1[16];
+        memset(c0, 0xaa, sizeof c0); memset(c1, 0xbb, sizeof c1);
+        isaac_audio_pcm_to_f32(raw + 1, 11u, 2, 16, c0, c1);
+        int pcm_ok = 1;
+        for (int i = 0; i < 11; ++i) {
+            float e0 = (float)s16_in[i * 2] / 32768.0f;
+            float e1 = (float)s16_in[i * 2 + 1] / 32768.0f;
+            if (memcmp(&c0[i], &e0, 4) != 0 || memcmp(&c1[i], &e1, 4) != 0) pcm_ok = 0;
+        }
+        check(pcm_ok, "r31 pcm_to_f32: unaligned stereo16 (SIMD + tail) bit-exact");
+        isaac_audio_pcm_to_f32(raw + 1, 11u, 1, 16, c0, NULL);
+        pcm_ok = 1;
+        for (int i = 0; i < 11; ++i) {
+            float e0 = (float)s16_in[i] / 32768.0f;
+            if (memcmp(&c0[i], &e0, 4) != 0) pcm_ok = 0;
+        }
+        check(pcm_ok, "r31 pcm_to_f32: unaligned mono16 (SIMD + tail) bit-exact");
+        uint8_t u8_in[6] = { 0u, 255u, 128u, 64u, 192u, 1u };
+        isaac_audio_pcm_to_f32(u8_in, 3u, 2, 8, c0, c1);
+        check(c0[0] == -1.0f && c1[0] == 127.0f / 128.0f && c0[1] == 0.0f && c1[1] == -0.5f
+              && c0[2] == 0.5f && c1[2] == -127.0f / 128.0f,
+              "r31 pcm_to_f32: stereo8 exact");
+
+        /* 2. SIMD128 isaac_fast_vorbis_interleave: 11 stereo frames (SIMD 4+4 + 3 tail) */
+        {
+            uint32_t vb = isaac_guest_alloc(64u), vc0 = isaac_guest_alloc(64u),
+                     vc1 = isaac_guest_alloc(64u), vpp = isaac_guest_alloc(16u);
+            float f0[11] = { -0.0f, 0.0f, 0.5f, -0.5f, 1.0f, -1.0f, 2.5f, -2.5f, 0.125f, -0.25f, 0.75f };
+            float f1[11] = { 0.25f, -0.125f, -1.5f, 1.5f, 0.0f, -0.0f, -0.75f, 0.5f, 3.0f, -3.0f, 0.0625f };
+            memcpy(isaac_g(vc0), f0, sizeof f0);
+            memcpy(isaac_g(vc1), f1, sizeof f1);
+            isaac_w32(vpp, vc0); isaac_w32(vpp + 4u, vc1);
+            int ok = isaac_fast_vorbis_interleave(2, vb, 2, vpp, 0, 11);
+            int16_t got[22], want[22];
+            memcpy(got, isaac_g(vb), sizeof got);
+            for (int j = 0; j < 11; ++j) {
+                float a = f0[j] + 384.0f, b = f1[j] + 384.0f;
+                int32_t ba, bb; memcpy(&ba, &a, 4); memcpy(&bb, &b, 4);
+                int32_t sa = (int32_t)((uint32_t)ba + 0xbc400000u);
+                int32_t sb = (int32_t)((uint32_t)bb + 0xbc400000u);
+                if ((uint32_t)(sa + 0x8000) > 0xffffu) sa = ((sa >> 31) & (int32_t)0xffff0001u) + 0x7fff;
+                if ((uint32_t)(sb + 0x8000) > 0xffffu) sb = ((sb >> 31) & (int32_t)0xffff0001u) + 0x7fff;
+                want[j * 2] = (int16_t)sa; want[j * 2 + 1] = (int16_t)sb;
+            }
+            check(ok == 1 && memcmp(got, want, sizeof want) == 0,
+                  "r31 vorbis_interleave: SIMD128 11-frame stereo bit-exact vs scalar bias trick");
+            isaac_guest_free(vb); isaac_guest_free(vc0); isaac_guest_free(vc1); isaac_guest_free(vpp);
+        }
+
+        /* 3. SIMD128 isaac_fast_inverse_mdct vs scalar reference across n=64,256,512,2048 */
+        {
+            const uint32_t sizes[4] = { 64u, 256u, 512u, 2048u };
+            int all_imdct_ok = 1;
+            for (int si = 0; si < 4; ++si) {
+                const uint32_t n = sizes[si], n2 = n >> 1, n4 = n >> 2, n8 = n >> 3;
+                uint32_t mem = isaac_guest_alloc(0x800u + (n + n2 * 3u + n4 + n8) * 4u + 64u);
+                memset(isaac_g(mem), 0, 0x800u);
+                uint32_t fva = mem;
+                uint32_t buf_va = mem + 0x800u;
+                uint32_t a_va = buf_va + n * 4u;
+                uint32_t b_va = a_va + n2 * 4u;
+                uint32_t c_va = b_va + n2 * 4u;
+                uint32_t br_va = c_va + n4 * 4u;
+                isaac_w32(fva + 0x43cu, a_va);
+                isaac_w32(fva + 0x444u, b_va);
+                isaac_w32(fva + 0x44cu, c_va);
+                isaac_w32(fva + 0x45cu, br_va);
+                float *in = (float *)isaac_g(buf_va);
+                float *A = (float *)isaac_g(a_va), *B = (float *)isaac_g(b_va), *C = (float *)isaac_g(c_va);
+                uint16_t *br = (uint16_t *)isaac_g(br_va);
+                uint32_t rng = 0x13579bdfu ^ (n * 2654435761u);
+                for (uint32_t i = 0; i < n; ++i) { rng = rng * 1664525u + 1013904223u; in[i] = ((int32_t)rng / 2147483648.0f) * 0.5f; }
+                for (uint32_t i = 0; i < n2; ++i) { rng = rng * 1664525u + 1013904223u; A[i] = ((int32_t)rng / 2147483648.0f); }
+                for (uint32_t i = 0; i < n2; ++i) { rng = rng * 1664525u + 1013904223u; B[i] = ((int32_t)rng / 2147483648.0f); }
+                for (uint32_t i = 0; i < n4; ++i) { rng = rng * 1664525u + 1013904223u; C[i] = ((int32_t)rng / 2147483648.0f); }
+                for (uint32_t i = 0; i < n8; ++i) br[i] = (uint16_t)(((i * 7u) % (n8)) * 4u);
+                /* Scalar reference matching stb_vorbis Steps 1..8 */
+                float *ref = (float *)malloc(n * 4u), *ref2 = (float *)malloc(n2 * 4u);
+                memcpy(ref, in, n * 4u);
+                {
+                    float *d = ref2 + n2 - 2; const float *AA = A, *e = ref, *es = ref + n2;
+                    for (; e != es; e += 4, AA += 2, d -= 2) { d[1] = AA[0]*e[0] - AA[1]*e[2]; d[0] = AA[0]*e[2] + AA[1]*e[0]; }
+                    for (e = ref + n2 - 3; ref2 <= d; d -= 2, AA += 2, e -= 4) { d[1] = -e[2]*AA[0] - -e[0]*AA[1]; d[0] = -e[0]*AA[0] - AA[1]*e[2]; }
+                }
+                {
+                    const float *AA = A + n2 - 8;
+                    if (A <= AA) {
+                        const float *e0 = ref2 + n4 + 2, *e1 = ref2 + 2; float *d0 = ref + n4, *d1 = ref + 1;
+                        do {
+                            float a = e0[-2], b = e1[-2], v41 = e0[-1] - e1[-1], c = e0[0], dv = e1[0], v43 = e0[1] - e1[1];
+                            d0[1] = e0[-1]+e1[-1]; d0[0] = e1[-2]+e0[-2]; d1[0] = v41*AA[4]-(a-b)*AA[5]; d1[-1] = (a-b)*AA[4]+v41*AA[5];
+                            d0[3] = e1[1]+e0[1]; d0[2] = e0[0]+e1[0]; d1[2] = v43*AA[0]-(c-dv)*AA[1]; d1[1] = v43*AA[1]+(c-dv)*AA[0];
+                            e1 += 4; e0 += 4; AA -= 8; d1 += 4; d0 += 4;
+                        } while (A <= AA);
+                    }
+                }
+                /* Step 3 scalar helpers */
+                {
+                    int ld = 0; for (uint32_t t = n; t; t >>= 1) ++ld;
+                    /* iter0 x2 */
+                    for (int h = 0; h < 2; ++h) {
+                        float *e2 = ref + (int)(h == 0 ? n2 - 1 : n2 - n4 - 1) - (int)n8, *e0 = e2 + (int)n8 - 2;
+                        const float *Ap = A;
+                        for (int ii = (int)(n >> 4) >> 2; ii > 0; --ii, Ap += 32, e2 -= 8, e0 -= 8) {
+                            for (int p = 0; p < 4; ++p) {
+                                int o0 = 2 - p*2, o2 = -p*2;
+                                float k00 = e0[o0] - e2[o2], k01 = e0[o0-1] - e2[o2-1];
+                                e0[o0] += e2[o2]; e0[o0-1] += e2[o2-1];
+                                e2[o2] = k00*Ap[p*8] - k01*Ap[p*8+1]; e2[o2-1] = k01*Ap[p*8] + k00*Ap[p*8+1];
+                            }
+                        }
+                    }
+                    /* r_loop x4 at k1=16 + loop */
+                    for (int h = 0; h < 4; ++h) {
+                        float *e2 = ref + (int)(n2 - n8 * (uint32_t)h - 1) - (int)(n >> 4), *e0 = e2 + (int)(n >> 4) - 2;
+                        const float *Ap = A;
+                        for (int ii = (int)(n >> 5) >> 2; ii > 0; --ii, e2 -= 8, e0 -= 8) {
+                            for (int p = 0; p < 4; ++p, Ap += 16) {
+                                int o0 = 2 - p*2, o2 = -p*2;
+                                float k00 = e0[o0] - e2[o2], k01 = e0[o0-1] - e2[o2-1];
+                                e0[o0] += e2[o2]; e0[o0-1] += e2[o2-1];
+                                e2[o2] = k00*Ap[0] - k01*Ap[1]; e2[o2-1] = k00*Ap[1] + k01*Ap[0];
+                            }
+                        }
+                    }
+                    int l = 2, lim = 4, bound = (ld - 4) >> 1;
+                    while (l < bound) {
+                        int k0 = (int)n >> (l + 2); lim <<= 1;
+                        int i_off = (int)n2 - 1;
+                        for (int h = lim; h != 0; --h, i_off -= k0) {
+                            float *e2 = ref + i_off - (k0 >> 1), *e0 = e2 + (k0 >> 1) - 2;
+                            const float *Ap = A; int k1 = 1 << (l + 3);
+                            for (int ii = ((int)n >> (l + 4)) >> 2; ii > 0; --ii, e2 -= 8, e0 -= 8) {
+                                for (int p = 0; p < 4; ++p, Ap += k1) {
+                                    int o0 = 2 - p*2, o2 = -p*2;
+                                    float k00 = e0[o0] - e2[o2], k01 = e0[o0-1] - e2[o2-1];
+                                    e0[o0] += e2[o2]; e0[o0-1] += e2[o2-1];
+                                    e2[o2] = k00*Ap[0] - k01*Ap[1]; e2[o2-1] = k00*Ap[1] + k01*Ap[0];
+                                }
+                            }
+                        }
+                        ++l;
+                    }
+                    if (l < ld - 7) {
+                        int kbase = 1 << l, sh = l + 6, count = (ld - 7) - l;
+                        do {
+                            int k0 = (int)n >> (sh - 4), k1 = kbase << 3, rlim = (int)n >> sh; kbase <<= 1;
+                            const float *A0 = A; int i_off = (int)n2 - 1;
+                            for (; rlim > 0; --rlim, A0 += k1 * 4, i_off -= 8) {
+                                float *e2 = ref + i_off - (k0 >> 1), *e0 = e2 + (k0 >> 1) - 2;
+                                for (int c = kbase; c > 0; --c, e2 -= k0, e0 -= k0) {
+                                    for (int p = 0; p < 4; ++p) {
+                                        int o0 = 2 - p*2, o2 = -p*2;
+                                        float k00 = e0[o0] - e2[o2], k01 = e0[o0-1] - e2[o2-1];
+                                        e0[o0] += e2[o2]; e0[o0-1] += e2[o2-1];
+                                        e2[o2] = k00*A0[p*k1] - k01*A0[p*k1+1]; e2[o2-1] = k00*A0[p*k1+1] + k01*A0[p*k1];
+                                    }
+                                }
+                            }
+                            ++sh; --count;
+                        } while (count != 0);
+                    }
+                    /* ld654 */
+                    {
+                        const float A2 = A[n >> 3]; float *z = ref + n2 - 1, *base = z - 16 * (int)(n >> 5);
+                        for (; base < z; z -= 16) {
+                            float f13=z[-1]-z[-9], f10=z[-9]+z[-1], f4=z[0]-z[-8], f6=z[-8]+z[0];
+                            float f17=z[-3]-z[-11], f11=z[-11]+z[-3], f7=z[-2]-z[-10], f14=z[-10]+z[-2];
+                            float f15=z[-14]-z[-6], f12=z[-6]+z[-14], f5=(f17+f7)*A2, f8=z[-5]-z[-13];
+                            float f18=(f17-f7)*A2; f7=z[-12]-z[-4]; float f20=z[-4]+z[-12];
+                            f17=z[-7]-z[-15]; float f16=z[-15]+z[-7], f21=z[-13]+z[-5], f9=f6-f20; f20+=f6;
+                            float f19=(f17+f15)*A2; f17=(f15-f17)*A2; f6=f12+f14; f14-=f12; f12=f11-f16; f16+=f11;
+                            z[0]=f6+f20; z[-2]=f20-f6; f6=f10-f21; f21+=f10; z[-4]=f12+f9; z[-6]=f9-f12;
+                            f9=f4+f8; f4-=f8; z[-1]=f16+f21; z[-3]=f21-f16; z[-7]=f6+f14; f12=f19+f5; z[-5]=f6-f14;
+                            f5-=f19; f14=f18-f17; f17+=f18; z[-8]=f12+f9; z[-10]=f9-f12; z[-12]=f14+f4; z[-14]=f4-f14;
+                            f4=f13+f7; f13-=f7; z[-9]=f17+f4; z[-11]=f4-f17; z[-13]=f13-f5; z[-15]=f13+f5;
+                        }
+                    }
+                    /* step 4 + step 7 + step 8 */
+                    {
+                        float *d0 = ref2 + n2 - 4, *d1 = ref2 + n4 - 4, *d2 = ref2 + n2 - 2;
+                        const uint16_t *bp = br;
+                        for (; ref2 <= d1; d1 -= 4, bp += 2, d2 -= 4) {
+                            unsigned k = bp[0]; d2[1]=ref[k]; d2[0]=ref[k+1]; d1[3]=ref[k+2]; d1[2]=ref[k+3];
+                            k = bp[1]; d2[-1]=ref[k]; d2[-2]=ref[k+1]; d1[1]=ref[k+2]; d1[0]=ref[k+3];
+                        }
+                        const float *Cp = C + 2; float *d = ref2 + 2;
+                        do {
+                            float a02=d[-1]+d0[3], a11=d[-2]-d0[2], b0=d[-2]+d0[2];
+                            float b1=Cp[-2]*a02+Cp[-1]*a11, b2=Cp[-1]*a02-Cp[-2]*a11, a13=d[-1]-d0[3];
+                            d[-2]=b0+b1; d[-1]=a13+b2; d0[2]=b0-b1; d0[3]=b2-a13;
+                            float s=d[1]+d0[1], t=d[0]-d0[0], v=d[0]+d0[0], w=d[1]-d0[1];
+                            float u=Cp[1]*s-Cp[0]*t, x=Cp[1]*t+Cp[0]*s;
+                            d[0]=v+x; d[1]=w+u; d0[0]=v-x; d0[1]=u-w;
+                            Cp += 4; d0 -= 4; d += 4;
+                        } while (d - 2 < d0);
+                    }
+                    {
+                        float *d0 = ref + n2 - 4, *d1 = ref + 2, *d2 = ref + n2 + 2, *d3 = d0 + n2 + 2;
+                        const float *e = ref2 + n2 - 8, *Bp = B + n2 - 2;
+                        for (; ref2 <= e; e -= 8, Bp -= 8, d1 += 4, d2 += 4, d0 -= 4, d3 -= 4) {
+                            float p0 = Bp[1]*e[6]-Bp[0]*e[7], p1 = -e[6]*Bp[0]-Bp[1]*e[7];
+                            d1[-2]=p0; d0[3]=-p0; d2[-2]=p1; d3[1]=p1;
+                            p0 = Bp[-1]*e[4]-Bp[-2]*e[5]; p1 = -e[4]*Bp[-2]-Bp[-1]*e[5];
+                            d1[-1]=p0; d0[2]=-p0; d2[-1]=p1; d3[0]=p1;
+                            p0 = Bp[-3]*e[2]-Bp[-4]*e[3]; p1 = -e[2]*Bp[-4]-Bp[-3]*e[3];
+                            d1[0]=p0; d0[1]=-p0; d2[0]=p1; d3[-1]=p1;
+                            p0 = Bp[-5]*e[0]-Bp[-6]*e[1]; p1 = -e[0]*Bp[-6]-Bp[-5]*e[1];
+                            d1[1]=p0; d0[0]=-p0; d2[1]=p1; d3[-2]=p1;
+                        }
+                    }
+                }
+                isaac_fast_inverse_mdct(buf_va, n, fva, 0u);
+                if (memcmp(in, ref, n * 4u) != 0) all_imdct_ok = 0;
+                free(ref); free(ref2);
+                isaac_guest_free(mem);
+            }
+            check(all_imdct_ok, "r31 inverse_mdct: SIMD128 Steps 1-8 bit-exact vs scalar for n=64,256,512,2048");
+        }
+
+        /* 4. isaac_fast_vorbis_finish_frame (0x00aa4f20) */
+        {
+            uint32_t mem = isaac_guest_alloc(4096u);
+            memset(isaac_g(mem), 0, 4096u);
+            uint32_t fva = mem, cb0 = mem + 0x600u, cb1 = mem + 0x700u,
+                     pw0 = mem + 0x800u, pw1 = mem + 0x900u, win0 = mem + 0xa00u;
+            isaac_w32(fva + 4u, 2u);
+            isaac_w32(fva + 0x80u, 18u); /* blocksize_0 = 18 -> prev = 9 (SIMD 4+4 + 1 tail) */
+            isaac_w32(fva + 0x330u, cb0); isaac_w32(fva + 0x334u, cb1);
+            isaac_w32(fva + 0x3b0u, pw0); isaac_w32(fva + 0x3b4u, pw1);
+            isaac_w32(fva + 0x454u, win0);
+            float *fc0 = (float *)isaac_g(cb0), *fc1 = (float *)isaac_g(cb1);
+            float *fp0 = (float *)isaac_g(pw0), *fp1 = (float *)isaac_g(pw1), *fw = (float *)isaac_g(win0);
+            for (int i = 0; i < 20; ++i) { fc0[i] = (float)(i + 1) * 0.25f; fc1[i] = (float)(i + 1) * -0.5f; }
+            for (int i = 0; i < 9; ++i) { fp0[i] = (float)(i + 2); fp1[i] = (float)(i + 3); fw[i] = (float)(i + 1) * 0.1f; }
+            /* prev == 0: returns 0, copies len-right to pw */
+            int32_t ret0 = -1;
+            int ok0 = isaac_fast_vorbis_finish_frame(fva, 18, 2, 11, &ret0);
+            check(ok0 == 1 && ret0 == 0 && isaac_r32(fva + 0x3f0u) == 7u && fp0[0] == fc0[11] && fp1[6] == fc1[17],
+                  "r31 vorbis_finish_frame: prev=0 returns 0 and copies tail to previous_window");
+            /* prev == 9: SIMD overlap-add + samples_output update */
+            isaac_w32(fva + 0x3f0u, 9u);
+            isaac_w32(fva + 0x598u, 100u);
+            for (int i = 0; i < 20; ++i) { fc0[i] = (float)(i + 1) * 0.25f; fc1[i] = (float)(i + 1) * -0.5f; }
+            for (int i = 0; i < 9; ++i) { fp0[i] = (float)(i + 2); fp1[i] = (float)(i + 3); }
+            float want0[9], want1[9];
+            for (int i = 0; i < 9; ++i) {
+                want0[i] = fp0[i] * fw[8 - i] + fc0[2 + i] * fw[i];
+                want1[i] = fp1[i] * fw[8 - i] + fc1[2 + i] * fw[i];
+            }
+            int32_t ret1 = -1;
+            int ok1 = isaac_fast_vorbis_finish_frame(fva, 18, 2, 11, &ret1);
+            check(ok1 == 1 && ret1 == 9 && isaac_r32(fva + 0x598u) == 109u
+                  && memcmp(fc0 + 2, want0, sizeof want0) == 0
+                  && memcmp(fc1 + 2, want1, sizeof want1) == 0,
+                  "r31 vorbis_finish_frame: SIMD128 overlap-add & samples_output bit-exact");
+            isaac_w32(fva + 0x3f0u, 5u); /* mismatch blocksize -> decline */
+            check(isaac_fast_vorbis_finish_frame(fva, 18, 2, 11, &ret1) == 0,
+                  "r31 vorbis_finish_frame: invalid prev window declines to lifted");
+            isaac_guest_free(mem);
+        }
+
+        /* 5. isaac_fast_vorbis_compute_floor1 (0x00aa40e0) */
+        {
+            float saved_inv[256];
+            memcpy(saved_inv, isaac_g(0x00b4e8a0u), sizeof saved_inv);
+            for (int i = 0; i < 256; ++i) ((float *)isaac_g(0x00b4e8a0u))[i] = (float)(i + 1) * 0.01f;
+            uint32_t mem = isaac_guest_alloc(4096u);
+            memset(isaac_g(mem), 0, 4096u);
+            uint32_t fva = mem, map_va = mem + 0x200u, chan_va = mem + 0x240u,
+                     fl_va = mem + 0x300u, out_va = mem + 0xa00u, fy_va = mem + 0xc00u;
+            isaac_w32(fva + 0x114u, fl_va);
+            isaac_w16(fva + 0x94u, 1u); /* floor_type[0] = 1 */
+            isaac_w32(map_va + 4u, chan_va);
+            *(uint8_t *)isaac_g(chan_va + 2u) = 0u;
+            *(uint8_t *)isaac_g(map_va + 9u) = 0u;
+            *(uint8_t *)isaac_g(fl_va + 0x634u) = 2u; /* mult = 2 */
+            isaac_w32(fl_va + 0x638u, 4u);            /* values = 4 */
+            /* Xlist: [0]=0, [1]=10, [2]=4, [3]=7; sorted_order: 0, 2, 3, 1 */
+            uint16_t xl[4] = { 0u, 10u, 4u, 7u };
+            uint8_t ord[4] = { 0u, 2u, 3u, 1u };
+            int16_t fy[4]  = { 10, 40, 25, -1 }; /* point 3 skipped (-1) */
+            memcpy(isaac_g(fl_va + 0x152u), xl, sizeof xl);
+            memcpy(isaac_g(fl_va + 0x346u), ord, sizeof ord);
+            memcpy(isaac_g(fy_va), fy, sizeof fy);
+            float *out = (float *)isaac_g(out_va), want[20];
+            for (int i = 0; i < 20; ++i) { out[i] = 1.0f; want[i] = 1.0f; }
+            /* Scalar reference: (0,20)->(4,50)->(10,80), flat tail 10..19 at 80 */
+            {
+                const float *inv = (const float *)isaac_g(0x00b4e8a0u);
+                int lx = 0, ly = 20;
+                int segx[2] = { 4, 10 }, segy[2] = { 50, 80 };
+                for (int s = 0; s < 2; ++s) {
+                    int hx = segx[s], hy = segy[s], dy = hy - ly, dx = hx - lx;
+                    int base = dy / dx, sy = (dy < 0 ? -1 : 1) + base;
+                    int ady = (dy < 0 ? -dy : dy) - (base < 0 ? -base : base) * dx;
+                    int err = 0, y = ly, x = lx;
+                    want[x] *= inv[y]; ++x;
+                    while (x < hx) { err += ady; if (err >= dx) { err -= dx; y += sy; } else y += base; want[x] *= inv[y]; ++x; }
+                    lx = hx; ly = hy;
+                }
+                for (int x = lx; x < 20; ++x) want[x] *= inv[ly];
+            }
+            int32_t fret = 0;
+            int fok = isaac_fast_vorbis_compute_floor1(fva, map_va, 0, 40, out_va, fy_va, &fret);
+            check(fok == 1 && fret == 1 && memcmp(out, want, sizeof want) == 0,
+                  "r31 compute_floor1: Bresenham + skipped point + SIMD128 flat tail bit-exact");
+            /* floor_type == 0 sets f->error = 0x15 and returns 0 */
+            isaac_w16(fva + 0x94u, 0u);
+            fok = isaac_fast_vorbis_compute_floor1(fva, map_va, 0, 40, out_va, fy_va, &fret);
+            check(fok == 1 && fret == 0 && isaac_r32(fva + 0x74u) == 0x15u,
+                  "r31 compute_floor1: floor_type=0 reports VORBIS_feature_not_supported");
+            memcpy(isaac_g(0x00b4e8a0u), saved_inv, sizeof saved_inv);
+            isaac_guest_free(mem);
+        }
+
+        /* 6. isaac_fast_vorbis_decode_residue (slow Huffman + in-page segment) & packet_rest */
+        {
+            uint32_t saved_rl[5];
+            float saved_inv[256];
+            memcpy(saved_rl, isaac_g(0x00ba8c3cu), sizeof saved_rl);
+            memcpy(saved_inv, isaac_g(0x00b4e8a0u), sizeof saved_inv);
+            uint32_t rl[5] = { 0u, 256u, 128u, 86u, 64u };
+            memcpy(isaac_g(0x00ba8c3cu), rl, sizeof rl);
+            for (int i = 0; i < 256; ++i) ((float *)isaac_g(0x00b4e8a0u))[i] = 1.0f;
+
+            uint32_t mem = isaac_guest_alloc(32768u);
+            memset(isaac_g(mem), 0, 32768u);
+            uint32_t fva = mem;
+            uint32_t cb_va = mem + 0x800u;     /* 2 codebooks x 0x830 = 0x1060 */
+            uint32_t cb0 = cb_va, cb1 = cb_va + 0x830u;
+            uint32_t rcfg = mem + 0x2000u;
+            uint32_t cwlen0 = mem + 0x2100u, cwlen1 = mem + 0x2120u;
+            uint32_t scw1 = mem + 0x2140u, sval1 = mem + 0x2160u;
+            uint32_t mult1 = mem + 0x2200u;
+            uint32_t cdata = mem + 0x2400u, cdat0 = mem + 0x2420u, rbooks = mem + 0x2440u;
+            uint32_t out0 = mem + 0x2800u, out1 = mem + 0x2c00u, rbufs = mem + 0x3000u, dnd = mem + 0x3010u;
+            uint32_t strm = mem + 0x3100u;
+            /* Codebook 0 (classbook): dims=1, entries=2, fast_huff 1-bit code 0 -> sym 0 */
+            isaac_w32(cb0, 1u); isaac_w32(cb0 + 4u, 2u); isaac_w32(cb0 + 8u, cwlen0);
+            *(uint8_t *)isaac_g(cwlen0) = 1u; *(uint8_t *)isaac_g(cwlen0 + 1u) = 1u;
+            for (uint32_t k = 0; k < 1024u; ++k) isaac_w16(cb0 + 0x24u + k * 2u, (uint16_t)(k & 1u));
+            /* Codebook 1 (residue book, dims=8): entry 0 = fast 1-bit '0', entry 1 = SLOW 12-bit 0xfff! */
+            isaac_w32(cb1, 8u); isaac_w32(cb1 + 4u, 10u); isaac_w32(cb1 + 8u, cwlen1);
+            *(uint8_t *)isaac_g(cb1 + 0x15u) = 1u; /* lookup_type */
+            isaac_w32(cb1 + 0x1cu, mult1);
+            isaac_w32(cb1 + 0x824u, scw1); isaac_w32(cb1 + 0x828u, sval1); isaac_w32(cb1 + 0x82cu, 2u);
+            for (uint32_t k = 0; k < 10u; ++k) *(uint8_t *)isaac_g(cwlen1 + k) = 12u;
+            *(uint8_t *)isaac_g(cwlen1 + 0u) = 1u;
+            *(uint8_t *)isaac_g(cwlen1 + 1u) = 12u;
+            /* sorted_codewords (MSB-aligned bit-reversed): 0x00000000 -> sym 0, 0xfff00000 -> sym 1 */
+            isaac_w32(scw1, 0x00000000u); isaac_w32(scw1 + 4u, 0xfff00000u);
+            isaac_w32(sval1, 0u); isaac_w32(sval1 + 4u, 1u);
+            /* fast_huff: even -> 0 (1-bit), odd -> -1 (triggers slow Huffman!) */
+            for (uint32_t k = 0; k < 1024u; ++k)
+                isaac_w16(cb1 + 0x24u + k * 2u, (k & 1u) ? (uint16_t)0xffffu : 0u);
+            float m1_vals[16] = {
+                1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f,
+                10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f, 70.0f, 80.0f
+            };
+            memcpy(isaac_g(mult1), m1_vals, sizeof m1_vals);
+            /* Residue 0: type=2, begin=0, end=16, part_size=8 (2 partitions), nclass=1, classbook=0 */
+            isaac_w32(fva + 4u, 2u);
+            isaac_w32(fva + 0x8cu, cb_va);
+            isaac_w16(fva + 0x11cu, 2u);
+            isaac_w32(fva + 0x19cu, rcfg);
+            isaac_w32(rcfg, 0u); isaac_w32(rcfg + 4u, 16u); isaac_w32(rcfg + 8u, 8u);
+            *(uint8_t *)isaac_g(rcfg + 0xcu) = 1u; *(uint8_t *)isaac_g(rcfg + 0xdu) = 0u;
+            isaac_w32(rcfg + 0x10u, cdata); isaac_w32(rcfg + 0x14u, rbooks);
+            isaac_w32(cdata, cdat0); isaac_w32(cdata + 4u, cdat0);
+            *(uint8_t *)isaac_g(cdat0) = 0u;
+            for (int p = 0; p < 8; ++p) isaac_w16(rbooks + (uint32_t)p * 2u, p == 0 ? 1u : (uint16_t)0xffffu);
+            /* Bitstream across 2 in-page segments (seg0=1 byte, seg1=4 bytes):
+             * part0: classbit=0 (1b), res sym0=0 (1b) -> bits 0,0
+             * part1: classbit=0 (1b), res sym1=0xfff (12b) -> bit 0, then twelve 1s!
+             * Total 15 bits = 0b0111_1111_1111_1000 = 0x7ff8 -> bytes 0xf8, 0x7f, 0x00, 0x00, 0x00 */
+            uint8_t pkt[5] = { 0xf8u, 0x7fu, 0x00u, 0x00u, 0x00u };
+            memcpy(isaac_g(strm), pkt, sizeof pkt);
+            isaac_w32(fva + 0x20u, strm); isaac_w32(fva + 0x28u, strm + 5u);
+            isaac_w32(fva + 0x46cu, 2u); /* segment_count = 2 */
+            *(uint8_t *)isaac_g(fva + 0x470u) = 1u;
+            *(uint8_t *)isaac_g(fva + 0x471u) = 4u;
+            *(uint8_t *)isaac_g(fva + 0x570u) = 1u; /* bytes_in_seg = 1 */
+            isaac_w32(fva + 0x574u, 1u);            /* next_seg = 1 */
+            isaac_w32(fva + 0x578u, 0u);            /* last_seg = 0 */
+            isaac_w32(rbufs, out0); isaac_w32(rbufs + 4u, out1);
+            *(uint8_t *)isaac_g(dnd) = 0u; *(uint8_t *)isaac_g(dnd + 1u) = 0u;
+            void *rsn = isaac_fast_vorbis_res_snap(fva, out0, out1, 16);
+            int rok = isaac_fast_vorbis_decode_residue(fva, rbufs, 2, 16, 0u, dnd, NULL, NULL);
+            float *fo0 = (float *)isaac_g(out0), *fo1 = (float *)isaac_g(out1);
+            check(rok == 1 && fo0[0] == 1.0f && fo1[0] == 2.0f && fo0[3] == 7.0f && fo1[3] == 8.0f
+                  && fo0[4] == 10.0f && fo1[4] == 20.0f && fo0[7] == 70.0f && fo1[7] == 80.0f
+                  && isaac_r32(fva + 0x578u) == 1u,
+                  "r31 decode_residue: dims=8 SIMD + 12-bit slow Huffman + in-page segment crossing");
+            check(rsn && !isaac_fast_vorbis_res_equal(rsn), "r31 res_snap detects decode state change");
+            isaac_fast_vorbis_res_restore(rsn);
+            check(isaac_fast_vorbis_res_equal(rsn), "r31 res_restore returns exact pre-call state");
+            free(rsn);
+
+            memcpy(isaac_g(0x00ba8c3cu), saved_rl, sizeof saved_rl);
+            memcpy(isaac_g(0x00b4e8a0u), saved_inv, sizeof saved_inv);
+            isaac_guest_free(mem);
+        }
+
+        /* 7. isaac_fast_sp_assign (0x0040c3b0) */
+        {
+            uint32_t mem = isaac_guest_alloc(1024u);
+            memset(isaac_g(mem), 0, 1024u);
+            uint32_t vt_h = mem, vt_m = mem + 0x20u, cs1 = mem + 0x40u, cs2 = mem + 0x60u,
+                     h1 = mem + 0x80u, h2 = mem + 0xa0u, sp_dst = mem + 0xc0u, sp_src = mem + 0xd0u;
+            uint32_t saved_cb = isaac_r32(0x00c7163cu);
+            isaac_w32(0x00c7163cu, 0x00a12240u);
+            isaac_w32(vt_h + 4u, 0x0040c6b0u); isaac_w32(vt_h + 8u, 0x0040c690u); isaac_w32(vt_h + 0xcu, 0x0040c630u);
+            isaac_w32(vt_m + 0xcu, 0x00a157f0u); isaac_w32(vt_m + 0x10u, 0x00a159a0u);
+            isaac_w32(h1, vt_h); isaac_w16(h1 + 4u, 4u); isaac_w32(h1 + 8u, vt_m); *(uint8_t *)isaac_g(h1 + 0xcu) = 1u; isaac_w32(h1 + 0x10u, cs1);
+            isaac_w32(h2, vt_h); isaac_w16(h2 + 4u, 3u); isaac_w32(h2 + 8u, vt_m); *(uint8_t *)isaac_g(h2 + 0xcu) = 1u; isaac_w32(h2 + 0x10u, cs2);
+            isaac_w32(sp_dst, 0x1111u); isaac_w32(sp_dst + 4u, h1);
+            isaac_w32(sp_src, 0x2222u); isaac_w32(sp_src + 4u, h2);
+            check(isaac_fast_sp_assign(sp_dst, sp_src) == 1
+                  && isaac_r32(sp_dst) == 0x2222u && isaac_r32(sp_dst + 4u) == h2
+                  && isaac_r16(h1 + 4u) == 3u && isaac_r16(h2 + 4u) == 4u,
+                  "r31 sp_assign: swaps handles and updates both refcounts");
+            /* Same-handle assign (cnt >= 2) keeps refcount invariant */
+            check(isaac_fast_sp_assign(sp_dst, sp_src) == 1 && isaac_r16(h2 + 4u) == 4u,
+                  "r31 sp_assign: same-handle assign preserves refcount");
+            /* old_cnt == 2 must decline so owner-check runs in lifted */
+            isaac_w16(h2 + 4u, 2u);
+            isaac_w32(sp_src, 0x1111u); isaac_w32(sp_src + 4u, h1);
+            check(isaac_fast_sp_assign(sp_dst, sp_src) == 0 && isaac_r16(h2 + 4u) == 2u && isaac_r16(h1 + 4u) == 3u,
+                  "r31 sp_assign: old_cnt==2 declines untouched for owner-check");
+            isaac_w32(0x00c7163cu, saved_cb);
+            isaac_guest_free(mem);
+        }
+
+        /* 8. isaac_fast_a66e30 (0x00a66e30) + 0x00c37988 gen-cache invalidation */
+        {
+            uint32_t saved_m0 = isaac_r32(0x00c37988u), saved_m1 = isaac_r32(0x00c3798cu),
+                     saved_sh = isaac_r32(0x00c379b8u), saved_cb = isaac_r32(0x00c7163cu);
+            uint32_t saved_b[5];
+            for (uint32_t i = 0; i < 5u; ++i) saved_b[i] = isaac_r32(0x00c79900u + i * 4u);
+            uint32_t mem = isaac_guest_alloc(2048u);
+            memset(isaac_g(mem), 0, 2048u);
+            uint32_t sent = mem, n1 = mem + 0x40u, n2 = mem + 0x80u,
+                     tex1 = mem + 0x100u, tex2 = mem + 0x180u,
+                     vt_h = mem + 0x200u, vt_m = mem + 0x220u, cs1 = mem + 0x240u,
+                     h1 = mem + 0x280u, h2 = mem + 0x2a0u,
+                     shader = mem + 0x300u, svec = mem + 0x380u, dvec = mem + 0x3c0u,
+                     batch = mem + 0x400u;
+            isaac_w32(0x00c7163cu, 0x00a12240u);
+            isaac_w32(vt_h + 4u, 0x0040c6b0u); isaac_w32(vt_h + 8u, 0x0040c690u); isaac_w32(vt_h + 0xcu, 0x0040c630u);
+            isaac_w32(vt_m + 0xcu, 0x00a157f0u); isaac_w32(vt_m + 0x10u, 0x00a159a0u);
+            isaac_w32(h1, vt_h); isaac_w16(h1 + 4u, 5u); isaac_w32(h1 + 8u, vt_m); *(uint8_t *)isaac_g(h1 + 0xcu) = 1u; isaac_w32(h1 + 0x10u, cs1);
+            isaac_w32(h2, vt_h); isaac_w16(h2 + 4u, 5u); isaac_w32(h2 + 8u, vt_m); *(uint8_t *)isaac_g(h2 + 0xcu) = 1u; isaac_w32(h2 + 0x10u, cs1);
+            /* Multimap with colliding key 0x42 -> n1 (tex1) -> right child n2 (tex2) */
+            isaac_w32(sent, n1); isaac_w32(sent + 4u, n1); isaac_w32(sent + 8u, n2); *(uint8_t *)isaac_g(sent + 0xdu) = 1u;
+            isaac_w32(n1, sent); isaac_w32(n1 + 4u, sent); isaac_w32(n1 + 8u, n2); *(uint8_t *)isaac_g(n1 + 0xdu) = 0u;
+            isaac_w32(n1 + 0x10u, 0x42u); isaac_w32(n1 + 0x14u, tex1); isaac_w32(n1 + 0x18u, h1);
+            isaac_w32(n2, sent); isaac_w32(n2 + 4u, n1); isaac_w32(n2 + 8u, sent); *(uint8_t *)isaac_g(n2 + 0xdu) = 0u;
+            isaac_w32(n2 + 0x10u, 0x42u); isaac_w32(n2 + 0x14u, tex2); isaac_w32(n2 + 0x18u, h2);
+            isaac_w32(tex1 + 0x48u, 0x42u); isaac_w32(tex2 + 0x48u, 0x42u);
+            isaac_w32(0x00c37988u, sent); isaac_w32(0x00c3798cu, 2u);
+            /* Shader uniform vector + blend {0,1,0,1,0} */
+            isaac_w32(0x00c379b8u, shader);
+            isaac_w32(svec, 0xaau); isaac_w32(svec + 4u, 0xbbu);
+            isaac_w32(shader + 0x40u, svec); isaac_w32(shader + 0x44u, svec + 8u); isaac_w32(shader + 0x48u, svec + 8u);
+            isaac_w32(batch + 0x28u, dvec); isaac_w32(batch + 0x2cu, dvec); isaac_w32(batch + 0x30u, dvec + 16u);
+            isaac_w32(0x00c79900u, 0u); isaac_w32(0x00c79904u, 1u); isaac_w32(0x00c79908u, 0u);
+            isaac_w32(0x00c7990cu, 1u); isaac_w32(0x00c79910u, 0u);
+            isaac_fast_texmap_invalidate();
+            /* Miss -> duplicate key walk finds tex2; sets flag bit 0 & copies vector */
+            check(isaac_fast_a66e30(batch, tex2) == 1
+                  && isaac_r32(batch + 8u) == tex2 && isaac_r32(batch + 0xcu) == h2
+                  && isaac_r16(h2 + 4u) == 6u && (isaac_r8(batch + 4u) & 1u) == 1u
+                  && isaac_r32(batch + 0x2cu) == dvec + 8u
+                  && isaac_r32(dvec) == 0xaau && isaac_r32(dvec + 4u) == 0xbbu,
+                  "r31 a66e30: multimap duplicate-key lookup, SmartPointer, blend flag & vector copy");
+            /* Cache hit with non-default blend clears flag bit 0 */
+            isaac_w32(0x00c79900u, 2u);
+            check(isaac_fast_a66e30(batch, tex2) == 1 && (isaac_r8(batch + 4u) & 1u) == 0u
+                  && isaac_r16(h2 + 4u) == 6u,
+                  "r31 a66e30: O(1) cache hit clears blend flag bit 0 & keeps refcount stable");
+            /* Mutate map (remove tex2) + invalidate -> declines cleanly */
+            isaac_w32(n1 + 8u, sent); isaac_w32(0x00c3798cu, 1u);
+            isaac_fast_texmap_invalidate();
+            check(isaac_fast_a66e30(batch, tex2) == 0,
+                  "r31 a66e30: invalidated cache notices removed texture and declines");
+            /* Insufficient dst vector capacity declines without mutating refcount */
+            isaac_w32(batch + 0x30u, dvec + 4u);
+            check(isaac_fast_a66e30(batch, tex1) == 0 && isaac_r16(h1 + 4u) == 5u && isaac_r16(h2 + 4u) == 6u,
+                  "r31 a66e30: small dst vector capacity declines untouched");
+            isaac_w32(0x00c37988u, saved_m0); isaac_w32(0x00c3798cu, saved_m1);
+            isaac_w32(0x00c379b8u, saved_sh); isaac_w32(0x00c7163cu, saved_cb);
+            for (uint32_t i = 0; i < 5u; ++i) isaac_w32(0x00c79900u + i * 4u, saved_b[i]);
+            isaac_fast_texmap_invalidate();
+            isaac_guest_free(mem);
+        }
+
+        /* 9. recomp_call_indirect_ic shim fastpath never populates lifted IC slot */
+        {
+            extern void recomp_call_indirect_ic(CpuState *restrict s, uint32_t target,
+                                                uint32_t *va_slot, void (**fn_slot)(CpuState *restrict));
+            uint32_t stk = isaac_guest_alloc(64u);
+            CpuState sc;
+            memset(&sc, 0, sizeof sc);
+            sc.ESP = stk + 32u;
+            isaac_w32(sc.ESP, 0x00401234u);
+            uint32_t shim_va = 0u;
+            for (unsigned i = 0; i < isaac_import_count; ++i) {
+                if (isaac_imports[i].symbol && strcmp(isaac_imports[i].symbol, "GetCurrentThreadId") == 0) {
+                    shim_va = isaac_imports[i].shim_va;
+                    break;
+                }
+            }
+            uint32_t ic_va = 0u;
+            void (*ic_fn)(CpuState *restrict) = NULL;
+            if (shim_va) {
+                recomp_call_indirect_ic(&sc, shim_va, &ic_va, &ic_fn);
+                check(sc.EAX == 1u && sc.EIP == 0x00401234u && sc.ESP == stk + 36u
+                      && ic_va == 0u && ic_fn == NULL,
+                      "r31 shim_fast_dispatch: executes shim, purges stack, and leaves lifted IC empty");
+            }
+            isaac_guest_free(stk);
+        }
+    }
+
+    test_r32_preload();
+
+    /* Release 35 (#33/#34): compacted guest address map, 16 MiB overflow
+     * segments, dynamic FS slot/hash/kid tables, and ISAAC_LOW_RAM budgets. */
+    {
+        extern uint32_t isaac_heap_ovf_seg_bytes(void);
+        extern uint32_t isaac_heap_resolve_ovf_seg_bytes(const char *low_ram_env);
+        extern uint32_t isaac_fs_slot_cap(void);
+        extern uint32_t isaac_fs_resolve_win_slots(const char *slots_env, const char *low_ram_env);
+        extern void     isaac_fs_set_win_slots(uint32_t slots);
+        extern uint32_t isaac_fs_win_slots(void);
+        extern void     isaac_fs_set_lazy_preader(int (*fn)(const char *, uint8_t *, uint32_t, uint32_t));
+        extern void     isaac_fs_set_window_min(uint32_t bytes);
+        extern const uint8_t *isaac_fs_peek(const char *path, uint32_t *len);
+        extern uint64_t isaac_img_keep_resolve_budget(const char *img_keep_env, const char *low_ram_env);
+        extern void     isaac_render_gate_reset(void);
+        extern void     isaac_render_gate_set_low_ram(int level);
+        extern void     isaac_render_gate_resumed(double now_ms);
+        extern void     isaac_render_gate_presenting(double now_ms);
+        extern int      isaac_render_gate_decide_input(double now_ms, int have_game, uint32_t game_ticks, int input_edge);
+
+        check(ISAAC_HEAP_SIZE == 0x06000000u && ISAAC_HOST_BASE_VA == 0x07000000u && ISAAC_OVF_MAX >= 64u,
+              "r39 memory map: 96 MiB guest arena, compacted 112 MiB host base, 64 overflow slots");
+        check(isaac_heap_ovf_seg_bytes() == (16u << 20)
+              && isaac_heap_resolve_ovf_seg_bytes(NULL) == (16u << 20)
+              && isaac_heap_resolve_ovf_seg_bytes("1") == (16u << 20)
+              && isaac_heap_resolve_ovf_seg_bytes("2") == (8u << 20),
+              "r39 heap overflow: 16 MiB desktop/LOW_RAM=1, 8 MiB under ISAAC_LOW_RAM=2");
+        check(isaac_img_keep_resolve_budget(NULL, NULL) == (64ull << 20)
+              && isaac_img_keep_resolve_budget(NULL, "0") == (64ull << 20)
+              && isaac_img_keep_resolve_budget(NULL, "1") == (16ull << 20)
+              && isaac_img_keep_resolve_budget(NULL, "2") == (8ull << 20)
+              && isaac_img_keep_resolve_budget("32", "2") == (32ull << 20)
+              && isaac_img_keep_resolve_budget("0", "1") == 0ull,
+              "r39 img_keep: 64 MiB desktop, 16 MiB LOW_RAM=1, 8 MiB LOW_RAM=2, explicit env overrides");
+        check(isaac_fs_resolve_win_slots(NULL, NULL) == 32u
+              && isaac_fs_resolve_win_slots(NULL, "0") == 32u
+              && isaac_fs_resolve_win_slots(NULL, "1") == 8u
+              && isaac_fs_resolve_win_slots(NULL, "2") == 4u
+              && isaac_fs_resolve_win_slots("12", "2") == 12u
+              && isaac_fs_resolve_win_slots("0", NULL) == 1u
+              && isaac_fs_resolve_win_slots("99", NULL) == 32u,
+              "r39 fs_win_slots: 32 desktop, 8 LOW_RAM=1, 4 LOW_RAM=2, explicit env clamped 1..32");
+
+        /* R39 (#40) mobile smooth render-gate:
+         * - desktop (low_ram=0) & fast LOW_RAM=1 (update+render=8 ms <= 14 ms) draw odd frames (60 FPS)
+         * - struggling LOW_RAM=1 (update+render=16 ms > 14 ms) skips odd frames (30 FPS)
+         * - ultra-low-RAM (low_ram=2) always skips odd frames unless input_edge != 0 */
+        {
+            /* 1) desktop (low_ram=0) with 16 ms work still draws odd frame if < 33.3 ms */
+            isaac_render_gate_reset();
+            isaac_render_gate_set_low_ram(0);
+            isaac_render_gate_decide_input(100.0, 1, 1u, 0);
+            isaac_render_gate_presenting(106.0); /* render=6ms */
+            isaac_render_gate_resumed(110.0);
+            isaac_render_gate_decide_input(120.0, 1, 2u, 0); /* update=10ms -> sum=16ms */
+            isaac_render_gate_presenting(126.0);
+            int d_desk = isaac_render_gate_decide_input(127.0, 1, 2u, 0);
+
+            /* 2) fast LOW_RAM=1 (update=4 + render=4 = 8 ms <= 14 ms) draws odd frame (60 FPS) */
+            isaac_render_gate_reset();
+            isaac_render_gate_set_low_ram(1);
+            isaac_render_gate_decide_input(100.0, 1, 1u, 0);
+            isaac_render_gate_presenting(104.0); /* render=4ms */
+            isaac_render_gate_resumed(110.0);
+            isaac_render_gate_decide_input(114.0, 1, 2u, 0); /* update=4ms -> sum=8ms */
+            isaac_render_gate_presenting(118.0);
+            int d_fast1 = isaac_render_gate_decide_input(119.0, 1, 2u, 0);
+
+            /* 3) slow LOW_RAM=1 (update=10 + render=6 = 16 ms > 14 ms) skips odd frame (30 FPS) */
+            isaac_render_gate_reset();
+            isaac_render_gate_set_low_ram(1);
+            isaac_render_gate_decide_input(100.0, 1, 1u, 0);
+            isaac_render_gate_presenting(106.0); /* render=6ms */
+            isaac_render_gate_resumed(110.0);
+            isaac_render_gate_decide_input(120.0, 1, 2u, 0); /* update=10ms -> sum=16ms */
+            isaac_render_gate_presenting(126.0);
+            int d_slow1 = isaac_render_gate_decide_input(127.0, 1, 2u, 0);
+
+            /* 4) LOW_RAM=2 always skips odd frame even at 4 ms work, unless input_edge=1 */
+            isaac_render_gate_reset();
+            isaac_render_gate_set_low_ram(2);
+            isaac_render_gate_decide_input(100.0, 1, 1u, 0);
+            isaac_render_gate_presenting(102.0); /* render=2ms */
+            isaac_render_gate_resumed(110.0);
+            isaac_render_gate_decide_input(112.0, 1, 2u, 0); /* update=2ms -> sum=4ms */
+            isaac_render_gate_presenting(114.0);
+            int d_lr2_skip = isaac_render_gate_decide_input(115.0, 1, 2u, 0);
+            isaac_render_gate_resumed(130.0);
+            isaac_render_gate_decide_input(132.0, 1, 3u, 0);
+            isaac_render_gate_presenting(134.0);
+            int d_lr2_edge = isaac_render_gate_decide_input(135.0, 1, 3u, 1);
+            isaac_render_gate_reset();
+
+            check(d_desk == 0 && d_fast1 == 0 && d_slow1 == 1 && d_lr2_skip == 1 && d_lr2_edge == 0,
+                  "r39 render-gate: desktop/fast-LOW_RAM=1 keep 60 FPS; slow-LOW_RAM=1 and LOW_RAM=2 lock 30 FPS (preserving input edges)");
+        }
+
+        /* Dynamic FS table growth: force a live doubling past cap0 with intact
+         * rehashed lookups, directory listing (g_kid_*), and deletes. */
+        uint32_t cap0 = isaac_fs_slot_cap();
+        uint32_t nseed = cap0 < 2048u ? 1200u : cap0 + 16u;
+        int seeded_all = 1;
+        for (unsigned i = 0; i < nseed; ++i) {
+            char p[64];
+            uint8_t b[4] = { (uint8_t)(i & 0xffu), (uint8_t)(i >> 8), 0x5au, 0xa5u };
+            snprintf(p, sizeof p, "r35_grow/d%u/f%04u.bin", i / 1000u, i);
+            if (!isaac_fs_seed(p, b, sizeof b)) { seeded_all = 0; break; }
+        }
+        check(seeded_all && isaac_fs_slot_cap() > cap0 && isaac_fs_slot_cap() >= 2048u,
+              "r35 dynamic g_fs: grows cleanly past 1024 slots to >= 2048");
+        int lookup_ok = 1;
+        for (unsigned i = 0; i < nseed; i += 37u) {
+            char p[64];
+            snprintf(p, sizeof p, "r35_grow/d%u/f%04u.bin", i / 1000u, i);
+            uint32_t len = 0u;
+            const uint8_t *d = isaac_fs_peek(p, &len);
+            if (!d || len != 4u || d[0] != (uint8_t)(i & 0xffu) || d[1] != (uint8_t)(i >> 8)) {
+                lookup_ok = 0; break;
+            }
+        }
+        check(lookup_ok, "r35 dynamic g_fs: rehashed lookups return exact payloads after grow");
+
+        /* Directory listing across grown g_kid_* arrays sees all 1,000 files in d0 */
+        {
+            uint32_t pbuf = isaac_guest_alloc(256u), fbuf = isaac_guest_alloc(512u);
+            memcpy(isaac_g(pbuf), "r35_grow/d0/*", 14u);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu);
+            isaac_w32(cpu.ESP + 4u, pbuf);
+            isaac_w32(cpu.ESP + 8u, fbuf);
+            imp_kernel32__FindFirstFileA(&cpu);
+            uint32_t fh = cpu.EAX, found = 0u;
+            if (fh != 0xFFFFFFFFu) {
+                ++found;
+                for (;;) {
+                    memset(&cpu, 0, sizeof cpu);
+                    cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                    isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                    isaac_w32(cpu.ESP + 4u, fh);
+                    isaac_w32(cpu.ESP + 8u, fbuf);
+                    imp_kernel32__FindNextFileA(&cpu);
+                    if (!cpu.EAX) break;
+                    ++found;
+                }
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, fh);
+                imp_kernel32__FindClose(&cpu);
+            }
+            check(found == 1000u, "r35 dynamic g_kid_*: FindFirst/Next enumerates all 1000 files after grow");
+            /* Clean up seeded test files via DeleteFileA */
+            int del_ok = 1;
+            for (unsigned i = 0; i < nseed; ++i) {
+                char p[64];
+                snprintf(p, sizeof p, "r35_grow/d%u/f%04u.bin", i / 1000u, i);
+                memcpy(isaac_g(pbuf), p, strlen(p) + 1u);
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, pbuf);
+                imp_kernel32__DeleteFileA(&cpu);
+                if (cpu.EAX != 1u) { del_ok = 0; break; }
+            }
+            char lastp[64];
+            snprintf(lastp, sizeof lastp, "r35_grow/d%u/f%04u.bin", (nseed - 1u) / 1000u, nseed - 1u);
+            check(del_ok && isaac_fs_peek("r35_grow/d0/f0000.bin", NULL) == NULL
+                  && isaac_fs_peek(lastp, NULL) == NULL,
+                  "r35 dynamic g_fs: DeleteFileA removes entries cleanly after grow");
+            isaac_guest_free(pbuf);
+            isaac_guest_free(fbuf);
+        }
+
+        /* Adaptive FS_WIN_SLOTS LRU cap enforcement: with 2 slots, touching
+         * windows 0, 1, 2 evicts window 0 and forces a 4th pread on re-read. */
+        {
+            uint32_t pbuf = isaac_guest_alloc(128u), mbuf = isaac_guest_alloc(16u), rbuf = isaac_guest_alloc(64u);
+            isaac_fs_set_lazy_preader(selftest_preader);
+            isaac_fs_set_window_min(1u);
+            isaac_fs_set_win_slots(2u);
+            check(isaac_fs_win_slots() == 2u, "r35 fs_win_slots: runtime slot cap override active");
+            isaac_fs_seed_lazy("data/WinCap.bin", WIN_FILE_SIZE);
+            memcpy(isaac_g(pbuf), "data/WinCap.bin", 16u);
+            memcpy(isaac_g(mbuf), "rb", 3u);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu);
+            isaac_w32(cpu.ESP + 4u, pbuf);
+            isaac_w32(cpu.ESP + 8u, mbuf);
+            imp_api_ms_win_crt_stdio__fopen(&cpu);
+            uint32_t fh = cpu.EAX;
+            uint32_t p0 = g_pread_calls;
+            static const uint32_t offs[4] = { 16u, (1u << 20) + 16u, (2u << 20) + 16u, 16u };
+            int bytes_ok = (fh != 0u);
+            for (unsigned k = 0; k < 4u && fh; ++k) {
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, fh);
+                isaac_w32(cpu.ESP + 8u, offs[k]);
+                isaac_w32(cpu.ESP + 12u, 0u);
+                imp_api_ms_win_crt_stdio__fseek(&cpu);
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, rbuf);
+                isaac_w32(cpu.ESP + 8u, 1u);
+                isaac_w32(cpu.ESP + 12u, 16u);
+                isaac_w32(cpu.ESP + 16u, fh);
+                imp_api_ms_win_crt_stdio__fread(&cpu);
+                if (cpu.EAX != 16u) bytes_ok = 0;
+                for (unsigned j = 0; j < 16u && bytes_ok; ++j)
+                    if (*(uint8_t *)isaac_g(rbuf + j) != win_byte(offs[k] + j)) bytes_ok = 0;
+            }
+            if (fh) {
+                memset(&cpu, 0, sizeof cpu);
+                cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+                isaac_w32(cpu.ESP, 0xDEADBEEFu);
+                isaac_w32(cpu.ESP + 4u, fh);
+                imp_api_ms_win_crt_stdio__fclose(&cpu);
+            }
+            check(bytes_ok && (g_pread_calls - p0) == 4u,
+                  "r35 fs_win_slots: 2-slot LRU cap evicts window 0 on 3rd window and refetches byte-exact");
+            isaac_fs_set_win_slots(0u);
+            isaac_fs_set_window_min(0u);
+            isaac_fs_set_lazy_preader(NULL);
+            isaac_guest_free(pbuf);
+            isaac_guest_free(mbuf);
+            isaac_guest_free(rbuf);
+        }
+    }
+
+    /* Release 36 (#37): overflow-VA range/boundary safety & cross-region refusal.
+     * Heavy mod stacks allocate inside g_isaac_ovf[] (>= ISAAC_HOST_BASE_VA).
+     * Verify isaac_guest_region_end, isaac_is_guest_range, and CRT memory shims
+     * handle overflow segments cleanly and refuse arena->overflow cross-region
+     * spans and 32-bit wrap-arounds. */
+    {
+        extern void imp_vcruntime140__memset(CpuState *s);
+        extern void imp_vcruntime140__memcpy(CpuState *s);
+        check(g_isaac_ovf_n >= 1u && g_isaac_ovf[0][0] >= ISAAC_HOST_BASE_VA && g_isaac_ovf[0][1] >= 0x1000u,
+              "r36 overflow-va: at least one overflow segment above ISAAC_HOST_BASE_VA is live");
+        if (g_isaac_ovf_n >= 1u && g_isaac_ovf[0][1] >= 0x1000u) {
+            const uint32_t ovf_s = g_isaac_ovf[0][0];
+            const uint32_t ovf_n = g_isaac_ovf[0][1];
+            const uint32_t ovf_e = ovf_s + ovf_n;
+            const uint32_t host_va = ISAAC_HOST_BASE_VA + 0x40u;
+
+            check(isaac_guest_region_end(ISAAC_HEAP_VA) == ISAAC_GUEST_LIMIT_VA
+                  && isaac_guest_region_end(ovf_s + 0x100u) == ovf_e
+                  && isaac_guest_region_end(host_va) == 0u
+                  && isaac_guest_region_end(ISAAC_GUEST_LIMIT_VA) == 0u,
+                  "r36 overflow-va: isaac_guest_region_end returns exact region end for arena/overflow and 0 for host");
+
+            check(isaac_is_guest_range(ISAAC_HEAP_VA, 256u)
+                  && isaac_is_guest_range(ovf_s + 0x100u, 256u)
+                  && isaac_is_guest_range(ovf_e - 16u, 16u)
+                  && !isaac_is_guest_range(ovf_e - 16u, 17u)
+                  && !isaac_is_guest_range(ISAAC_HEAP_VA, (ovf_s + 64u) - ISAAC_HEAP_VA)
+                  && !isaac_is_guest_range(host_va, (ovf_s + 64u) - host_va)
+                  && !isaac_is_guest_range(0xFFFFFFF0u, 0x20u)
+                  && !isaac_is_guest_range(ovf_s, 0xFFFFFF00u),
+                  "r36 overflow-va: isaac_is_guest_range rejects cross-region, past-end, host, and wrap spans");
+
+            /* Cross-region memset/memcpy bridging arena->overflow must be refused
+             * without touching overflow bytes or host memory in between. */
+            uint8_t saved = *(uint8_t *)isaac_g(ovf_s + 32u);
+            *(uint8_t *)isaac_g(ovf_s + 32u) = 0xA5u;
+            uint32_t cross_len = (ovf_s + 64u) - (ISAAC_GUEST_LIMIT_VA - 32u);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu);
+            isaac_w32(cpu.ESP + 4u, ISAAC_GUEST_LIMIT_VA - 32u);
+            isaac_w32(cpu.ESP + 8u, 0x5Au);
+            isaac_w32(cpu.ESP + 12u, cross_len);
+            imp_vcruntime140__memset(&cpu);
+            int memset_safe = (*(uint8_t *)isaac_g(ovf_s + 32u) == 0xA5u);
+
+            uint32_t src_buf = isaac_guest_alloc(64u);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x1000u;
+            isaac_w32(cpu.ESP, 0xDEADBEEFu);
+            isaac_w32(cpu.ESP + 4u, ISAAC_GUEST_LIMIT_VA - 32u);
+            isaac_w32(cpu.ESP + 8u, src_buf);
+            isaac_w32(cpu.ESP + 12u, cross_len);
+            imp_vcruntime140__memcpy(&cpu);
+            int memcpy_safe = (*(uint8_t *)isaac_g(ovf_s + 32u) == 0xA5u);
+            *(uint8_t *)isaac_g(ovf_s + 32u) = saved;
+            if (src_buf) isaac_guest_free(src_buf);
+            check(memset_safe && memcpy_safe,
+                  "r36 overflow-va: memset/memcpy refuse cross-region arena->overflow spans safely");
+        }
+    }
+
+    /* Release 37/38 (#28): native real-EntityPlayer co-op auto-spawn, save unlocks, & direct StartNewGame. */
+    {
+        extern int isaac_coop_in_run(void);
+        extern int isaac_coop_slot_active(int slot);
+        extern int isaac_coop_char_unlocked(int player_type);
+        extern int isaac_coop_queue_spawn(int player_type, int controller_slot);
+        extern int isaac_coop_start_run(int p1_player_type, int difficulty);
+        extern void isaac_coop_drain_spawns(CpuState *restrict cpu);
+
+        uint32_t saved_game = isaac_r32(0x00c71678u);
+        uint32_t saved_mgr  = isaac_r32(0x00c7169cu);
+        uint32_t saved_mmgr = isaac_r32(0x00c72a20u);
+        uint32_t saved_imb  = isaac_r32(0x00c57b18u + 8u);
+        uint32_t saved_ime  = isaac_r32(0x00c57b18u + 0xcu);
+        isaac_w32(0x00c71678u, 0u);
+        isaac_w32(0x00c57b18u + 8u, 0u);
+        isaac_w32(0x00c57b18u + 0xcu, 0u);
+        check(!isaac_coop_in_run() && !isaac_coop_slot_active(0) && !isaac_coop_slot_active(1),
+              "r37 coop spawn: reports not-in-run when Game* is null");
+
+        uint32_t fake_mgr  = isaac_guest_alloc(0x4aa00u);
+        uint32_t fake_mmgr = isaac_guest_alloc(0x400u);
+        uint32_t fake_pcfg = isaac_guest_alloc(10u * 0x148u);
+        uint32_t fake_game = isaac_guest_alloc(0x26600u);
+        uint32_t fake_vec  = isaac_guest_alloc(32u);
+        uint32_t fake_p0   = isaac_guest_alloc(0x1800u);
+        uint32_t fake_p1   = isaac_guest_alloc(0x1800u);
+        uint32_t fake_im   = isaac_guest_alloc(32u);
+        uint32_t fake_pad  = isaac_guest_alloc(0x400u);
+        uint32_t fake_name = isaac_guest_alloc(32u);
+        if (fake_mgr && fake_mmgr && fake_pcfg && fake_game && fake_vec && fake_p0 && fake_p1 && fake_im && fake_pad && fake_name) {
+            memset(isaac_g(fake_mgr), 0, 0x4aa00u);
+            memset(isaac_g(fake_mmgr), 0, 0x400u);
+            memset(isaac_g(fake_pcfg), 0, 10u * 0x148u);
+            for (uint32_t pt = 0; pt < 10u; ++pt) {
+                uint32_t at = fake_pcfg + pt * 0x148u;
+                isaac_w32(at, pt);
+                int32_t ach = (pt == 0u) ? -1 : (pt == 2u ? 2 : (pt == 7u ? 79 : -2));
+                isaac_w32(at + 0xe8u, (uint32_t)ach);
+            }
+            isaac_w32(fake_mgr + 0x2a678u, fake_pcfg);
+            isaac_w32(fake_mgr + 0x2a67cu, fake_pcfg + 10u * 0x148u);
+            isaac_w32(0x00c7169cu, fake_mgr);
+            isaac_w32(0x00c72a20u, fake_mmgr);
+
+            /* Fresh save: Isaac unlocked, Cain(2) & Azazel(7) locked, spawn refused for locked chars. */
+            check(isaac_coop_char_unlocked(0) == 1
+                  && isaac_coop_char_unlocked(2) == 0
+                  && isaac_coop_char_unlocked(7) == 0
+                  && isaac_coop_char_unlocked(3) == 0
+                  && !isaac_coop_queue_spawn(7, 1)
+                  && !isaac_coop_queue_spawn(7, 0)
+                  && !isaac_coop_queue_spawn(7, 4)
+                  && !isaac_coop_queue_spawn(-1, 1),
+                  "r38 coop unlocks: fresh save locks Cain/Azazel and refuses locked spawn");
+
+            /* Unlock Cain (ach 2) & Azazel (ach 79) in PersistentGameData (+0x4c). */
+            *(uint8_t *)isaac_g(fake_mgr + 0x4cu + 2u) = 1u;
+            *(uint8_t *)isaac_g(fake_mgr + 0x4cu + 79u) = 1u;
+            check(isaac_coop_char_unlocked(2) == 1 && isaac_coop_char_unlocked(7) == 1
+                  && isaac_coop_queue_spawn(7, 1) == 1,
+                  "r38 coop unlocks: unlocking achievements in PGD enables Cain/Azazel and allows spawn");
+
+            /* Direct lobby New Run launch (ONLINE_SCREEN 19 -> Manager::StartNewGame). */
+            isaac_w32(fake_mmgr + 0x40u, 19u);
+            g_coop_mock_game = fake_game;
+            g_coop_mock_ep = fake_p1;
+            g_coop_mock_n = 0u;
+            g_coop_mock_start_ptype = -1;
+            g_coop_mock_start_diff = -1;
+            g_coop_mock_start_chal = 0xFFFFFFFFu;
+            check(isaac_coop_start_run(2, 1) == 1, "r38 coop start_run: queues direct New Run launch");
+            memset(&cpu, 0, sizeof cpu);
+            cpu.ESP = ISAAC_STACK_TOP_VA - 0x2000u;
+            isaac_coop_drain_spawns(&cpu);
+            check(g_coop_mock_n == 2u
+                  && g_coop_mock_log[0] == 0x009e9320u
+                  && g_coop_mock_log[1] == 0x00958aa0u
+                  && g_coop_mock_start_ptype == 2
+                  && g_coop_mock_start_chal == 0u
+                  && g_coop_mock_start_diff == 1
+                  && isaac_r32(fake_mmgr + 0x40u) == 3u,
+                  "r38 coop start_run: clears ONLINE_SCREEN and invokes Seeds::copy->Manager::StartNewGame(2, 0, Seeds, 1)");
+
+            memset(isaac_g(fake_game), 0, 0x26600u);
+            memset(isaac_g(fake_p0), 0, 0x1800u);
+            memset(isaac_g(fake_p1), 0, 0x1800u);
+            memset(isaac_g(fake_pad), 0, 0x400u);
+            isaac_w32(fake_p0 + 0x33cu, 0x43a00000u); /* 320.0f */
+            isaac_w32(fake_p0 + 0x340u, 0x43700000u); /* 240.0f */
+            isaac_w32(fake_p0 + 0x1618u, 0u);         /* P0 controller 0 */
+            isaac_w32(fake_vec, fake_p0);
+            isaac_w32(fake_game + 0x1baa8u, fake_vec);
+            isaac_w32(fake_game + 0x1baacu, fake_vec + 4u);
+            isaac_w32(fake_game + 0x264f8u, 5u);      /* frame >= 2 */
+            isaac_w32(0x00c71678u, fake_game);
+
+            check(isaac_coop_in_run() && isaac_coop_slot_active(0) && !isaac_coop_slot_active(1),
+                  "r37 coop spawn: detects live run and P0 active / P1 inactive");
+
+            /* Before InputManager registers "XInput Controller 2", drain must defer. */
+            g_coop_mock_n = 0u;
+            g_coop_mock_spawn_type = -1;
+            g_coop_mock_set_slot = -1;
+            isaac_coop_drain_spawns(&cpu);
+            check(g_coop_mock_n == 0u,
+                  "r37 coop spawn: defers spawn until InputManager hot-plugs matching XInput controller");
+
+            /* Register "XInput Controller 2" with InputDevice::controllerIndex = 2. */
+            memcpy(isaac_g(fake_name), "XInput Controller 2", 20u);
+            isaac_w32(fake_pad + 0x000u, 0x00b82c80u); /* InputDeviceGamepad vtable */
+            isaac_w32(fake_pad + 0x00cu, 2u);          /* InputDevice::controllerIndex */
+            isaac_w32(fake_pad + 0x378u, fake_name);   /* InputDeviceGamepad::GetName */
+            isaac_w32(fake_im + 0u, fake_pad);
+            isaac_w32(fake_im + 4u, 0u);
+            isaac_w32(0x00c57b18u + 8u, fake_im);
+            isaac_w32(0x00c57b18u + 0xcu, fake_im + 8u);
+
+            isaac_coop_drain_spawns(&cpu);
+            check(g_coop_mock_n == 4u
+                  && g_coop_mock_log[0] == 0x009b9cd0u
+                  && g_coop_mock_log[1] == 0x007a6450u
+                  && g_coop_mock_log[2] == 0x009a8620u
+                  && g_coop_mock_log[3] == 0x007bc740u
+                  && g_coop_mock_spawn_type == 7
+                  && g_coop_mock_set_slot == 2
+                  && isaac_r32(fake_p1 + 0x33cu) == 0x43a00000u
+                  && isaac_r32(fake_p1 + 0x340u) == 0x43700000u
+                  && isaac_coop_slot_active(1),
+                  "r37 coop spawn: drain invokes SpawnCoopPlayer->SetControllerIndex->AssignPlayerHUDs->PostSpawn and copies P0 pos");
+
+            /* Re-queuing an already-active slot must be a clean no-op (reconnect safety). */
+            g_coop_mock_n = 0u;
+            isaac_coop_queue_spawn(2, 1);
+            isaac_coop_drain_spawns(&cpu);
+            check(g_coop_mock_n == 0u,
+                  "r37 coop spawn: skips duplicate spawn when slot already owns a live EntityPlayer");
+            /* Issue #43: drain clears Nicalis's ONLINE_MODS_NEEDS_RESTART (4)
+             * gate at Manager+0x4a91c even when no coop spawn is queued. */
+            isaac_w32(fake_mgr + 0x4a91cu, 4u);
+            isaac_coop_drain_spawns(&cpu);
+            check(isaac_r32(fake_mgr + 0x4a91cu) == 0u,
+                  "r40 #43: coop drain clears Manager+0x4a91c online-mod gate (4 -> 0)");
+            g_coop_mock_ep = 0u;
+            g_coop_mock_game = 0u;
+        }
+        isaac_w32(0x00c57b18u + 8u, saved_imb);
+        isaac_w32(0x00c57b18u + 0xcu, saved_ime);
+        isaac_w32(0x00c72a20u, saved_mmgr);
+        isaac_w32(0x00c7169cu, saved_mgr);
+        isaac_w32(0x00c71678u, saved_game);
+        if (fake_name) isaac_guest_free(fake_name);
+        if (fake_pad) isaac_guest_free(fake_pad);
+        if (fake_im) isaac_guest_free(fake_im);
+        if (fake_p1) isaac_guest_free(fake_p1);
+        if (fake_p0) isaac_guest_free(fake_p0);
+        if (fake_vec) isaac_guest_free(fake_vec);
+        if (fake_game) isaac_guest_free(fake_game);
+        if (fake_pcfg) isaac_guest_free(fake_pcfg);
+        if (fake_mmgr) isaac_guest_free(fake_mmgr);
+        if (fake_mgr) isaac_guest_free(fake_mgr);
+    }
+    /* Issue #45: _setjmp3 + longjmp must restore exact post-ret ESP (no -4 shift) */
+    {
+        extern void imp_vcruntime140___setjmp3(CpuState *restrict cpu);
+        extern void imp_vcruntime140__longjmp(CpuState *restrict cpu);
+        uint32_t env = isaac_guest_alloc(0x80u);
+        uint32_t sp_call = ISAAC_STACK_TOP_VA - 0x4000u;
+        uint32_t sp_post_ret = sp_call + 4u;
+        if (env) {
+            memset(isaac_g(env), 0, 0x80u);
+            isaac_w32(sp_call, 0x00a64bbbu);          /* return address after call _setjmp3 */
+            isaac_w32(sp_call + 4u, env);             /* arg 0: env */
+            isaac_w32(sp_call + 8u, 3u);              /* arg 1: has_frame_info */
+            CpuState c;
+            memset(&c, 0, sizeof c);
+            c.ESP = sp_call;
+            c.EBP = sp_call + 0x40u;
+            c.EBX = 0x11112222u;
+            c.ESI = 0x33334444u;
+            c.EDI = 0x55556666u;
+            imp_vcruntime140___setjmp3(&c);
+            check(c.EAX == 0u && isaac_r32(env + 0x10u) == sp_post_ret && isaac_r32(env + 0x14u) == 0x00a64bbbu,
+                  "r40 #45: _setjmp3 saves post-ret ESP and continuation EIP");
+            /* Sentinel at [sp_post_ret - 4] must not be clobbered by longjmp. */
+            isaac_w32(sp_post_ret - 4u, 0xCAFEBABEu);
+            uint32_t sp_lj = sp_call - 0x100u;
+            isaac_w32(sp_lj, 0x00a64d1au);
+            isaac_w32(sp_lj + 4u, env);
+            isaac_w32(sp_lj + 8u, 1u);
+            c.ESP = sp_lj;
+            c.EBX = c.ESI = c.EDI = 0u;
+            imp_vcruntime140__longjmp(&c);
+            check(c.ESP == sp_post_ret
+                  && c.EIP == 0x00a64bbbu
+                  && c.EAX == 1u
+                  && c.EBX == 0x11112222u
+                  && c.ESI == 0x33334444u
+                  && c.EDI == 0x55556666u
+                  && isaac_r32(sp_post_ret - 4u) == 0xCAFEBABEu,
+                  "r40 #45: longjmp restores exact post-ret ESP without -4 shift or stack clobber");
+            isaac_guest_free(env);
+        }
     }
 
     isaac_module_report();

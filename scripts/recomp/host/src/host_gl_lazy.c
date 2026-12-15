@@ -44,6 +44,8 @@
 typedef struct {
     uint32_t target, level, ifmt, w, h, border, format, type;   /* the deferred glTexImage2D */
     uint32_t len;                                               /* bytes of code */
+    uint32_t floor_gen;                                         /* R32: floor generation tag */
+    uint32_t defer_seq;                                         /* R32: monotonic defer sequence */
     uint8_t gray;
     uint8_t *code;
 } lazy_tex;
@@ -54,6 +56,23 @@ static int g_lazy_mode = -1;
 static uint32_t g_lazy_min;
 static uint32_t g_lazy_pending, g_lazy_deferred, g_lazy_materialized, g_lazy_refused;
 static uint64_t g_lazy_held, g_lazy_raw_pending, g_lazy_raw_materialized;
+
+/* Release 32: idle-budgeted floor GPU texture drip state and guardrails. */
+#define LAZY_DRIP_MAX_TEX_BYTES    (1u << 20)   /* skip large sheets/atlases (> 1 MiB RGBA) */
+#define LAZY_DRIP_FLOOR_CAP_BYTES  (12u << 20)  /* <= 12 MiB decoded RGBA dripped per floor */
+typedef int (*isaac_lazy_drip_exec_fn)(uint32_t name, double *elapsed_ms_out);
+typedef double (*isaac_lazy_devmem_fn)(void);
+static isaac_lazy_drip_exec_fn g_drip_exec_fn;
+static isaac_lazy_devmem_fn    g_drip_devmem_fn;
+static uint32_t g_cur_floor_gen;
+static uint32_t g_defer_seq, g_settled_defer_seq;
+static uint32_t g_drip_scan_pos, g_drip_exhausted_gen, g_drip_exhausted_seq;
+static uint64_t g_floor_drip_bytes;
+static uint32_t g_drip_count, g_drip_skipped_busy, g_drip_skipped_lowram;
+static uint64_t g_drip_bytes;
+static double   g_drip_ms;
+static int      g_preload_tex_mode = -1;        /* 0 off, 1 force-on, 2 auto (devmem >= 8 GB) */
+static double   g_devmem_gb = -2.0;             /* -2 unqueried, -1 unknown/desktop, >0 GB */
 
 int isaac_lazy_tex_enabled(void) {
     if (g_lazy_mode < 0) {
@@ -67,19 +86,22 @@ int isaac_lazy_tex_enabled(void) {
 
 /* ---- the code ------------------------------------------------------------ */
 
-static void put32(uint8_t *out, size_t at, uint32_t v) {
-    out[at] = (uint8_t)v; out[at + 1] = (uint8_t)(v >> 8); out[at + 2] = (uint8_t)(v >> 16); out[at + 3] = (uint8_t)(v >> 24);
+static inline void put32(uint8_t *out, size_t at, uint32_t v) {
+    memcpy(out + at, &v, 4);
 }
-static uint32_t get32(const uint8_t *in, size_t at) {
-    return (uint32_t)in[at] | ((uint32_t)in[at + 1] << 8) | ((uint32_t)in[at + 2] << 16) | ((uint32_t)in[at + 3] << 24);
+static inline uint32_t get32(const uint8_t *in, size_t at) {
+    uint32_t v;
+    memcpy(&v, in + at, 4);
+    return v;
 }
-static uint32_t pixel(const uint8_t *px, uint32_t i) { return get32(px, (size_t)i * 4u); }
+static inline uint32_t pixel(const uint8_t *px, uint32_t i) { return get32(px, (size_t)i * 4u); }
 
 /* 1 if every pixel is r == g == b == a */
 int isaac_lazy_gray(const uint8_t *px, uint32_t npix) {
     for (uint32_t i = 0; i < npix; ++i) {
-        const uint8_t *p = px + (size_t)i * 4u;
-        if (p[0] != p[3] || p[1] != p[3] || p[2] != p[3]) return 0;
+        uint32_t v;
+        memcpy(&v, px + (size_t)i * 4u, 4);
+        if (v != (v >> 24) * 0x01010101u) return 0;
     }
     return 1;
 }
@@ -122,9 +144,10 @@ static size_t lazy_encode_to(const uint8_t *px, uint32_t npix, int gray, uint8_t
 #define FLUSH() do { if (litlen) { \
         if (cap - o < 5u || (cap - o - 5u) / size < litlen) return LAZY_OVER; \
         o += put_head(out, o, litlen, 0u); \
-        if (out) for (uint32_t k = 0; k < litlen; ++k) { \
-            if (gray) out[o + k] = px[(size_t)(lit + k) * 4u + 3u]; \
-            else memcpy(out + o + (size_t)k * 4u, px + (size_t)(lit + k) * 4u, 4); } \
+        if (out) { \
+            if (gray) { for (uint32_t k = 0; k < litlen; ++k) out[o + k] = px[(size_t)(lit + k) * 4u + 3u]; } \
+            else { memcpy(out + o, px + (size_t)lit * 4u, (size_t)litlen * 4u); } \
+        } \
         o += (size_t)litlen * size; litlen = 0; } } while (0)
     while (i < npix) {
         uint32_t v = pixel(px, i), r = 1;
@@ -180,10 +203,23 @@ int isaac_lazy_decode_next(const uint8_t *code, size_t len, int gray, isaac_lazy
         }
         uint32_t n = c->left < npix - i ? c->left : npix - i;
         if (c->repeat) {
-            for (uint32_t k = 0; k < n; ++k) put32(px, (size_t)(i + k) * 4u, c->value);
+            uint8_t *dst = px + (size_t)i * 4u;
+            if (c->value == 0u) memset(dst, 0, (size_t)n * 4u);
+            else {
+                uint32_t v = c->value;
+                for (uint32_t k = 0; k < n; ++k) memcpy(dst + (size_t)k * 4u, &v, 4);
+            }
         } else {
-            if (gray) for (uint32_t k = 0; k < n; ++k) memset(px + (size_t)(i + k) * 4u, code[c->p + k], 4);
-            else memcpy(px + (size_t)i * 4u, code + c->p, (size_t)n * 4u);
+            if (gray) {
+                uint8_t *dst = px + (size_t)i * 4u;
+                const uint8_t *src = code + c->p;
+                for (uint32_t k = 0; k < n; ++k) {
+                    uint32_t v = (uint32_t)src[k] * 0x01010101u;
+                    memcpy(dst + (size_t)k * 4u, &v, 4);
+                }
+            } else {
+                memcpy(px + (size_t)i * 4u, code + c->p, (size_t)n * 4u);
+            }
             c->p += (size_t)n * size;
         }
         c->left -= n;
@@ -198,9 +234,30 @@ int isaac_lazy_decode(const uint8_t *code, size_t len, int gray, uint8_t *px, ui
     return isaac_lazy_decode_next(code, len, gray, &c, px, npix) && !c.left && c.p == len;
 }
 
-/* rows per upload band: the GL transfer chunk of round 60 (a test may shrink it) */
-static uint32_t g_lazy_band = 4u << 20;
-void isaac_lazy_set_band(uint32_t bytes) { g_lazy_band = bytes ? bytes : 4u << 20; }
+/* rows per upload band: the GL transfer chunk of round 60 (a test may shrink it;
+ * Release 35 + 39: 512 KiB under ISAAC_LOW_RAM>=2, 1 MiB under ISAAC_LOW_RAM=1,
+ * 4 MiB on desktop). */
+#define LAZY_BAND_DEFAULT (4u << 20)
+#define LAZY_BAND_LOW_RAM (1u << 20)
+#define LAZY_BAND_ULTRA_LOW_RAM (512u << 10)
+#define LAZY_EXACT_PASS_BYTES (4u << 20)
+static uint32_t g_lazy_band = LAZY_BAND_DEFAULT;
+static uint32_t g_lazy_band_override;
+static int g_lazy_low_ram = -1;
+void isaac_lazy_set_band(uint32_t bytes) {
+    g_lazy_band_override = bytes;
+    g_lazy_band = bytes ? bytes : LAZY_BAND_DEFAULT;
+}
+static uint32_t lazy_band_bytes(void) {
+    if (g_lazy_band_override) return g_lazy_band_override;
+    if (g_lazy_low_ram < 0) {
+        const char *e = getenv("ISAAC_LOW_RAM");
+        int v = (e && *e) ? atoi(e) : 0;
+        g_lazy_low_ram = v > 0 ? v : 0;
+    }
+    if (g_lazy_low_ram >= 2) return LAZY_BAND_ULTRA_LOW_RAM;
+    return g_lazy_low_ram >= 1 ? LAZY_BAND_LOW_RAM : g_lazy_band;
+}
 
 /* ---- the table ----------------------------------------------------------- */
 
@@ -229,13 +286,29 @@ int isaac_lazy_tex_defer(uint32_t name, uint32_t target, uint32_t level, uint32_
     uint64_t raw = (uint64_t)npix * 4u;
     if (raw < g_lazy_min) return 0;
     int gray = isaac_lazy_gray(px, npix);
-    /* a code of more than half the RGBA is not kept: one pass, into a buffer of that half */
+    /* Release 35: for large textures (> 4 MiB RGBA, e.g. 4096x4096 CJK glyph
+     * pages = 64 MiB), avoid allocating a 32 MiB temporary buffer while the
+     * guest still holds the RGBA pixels. Measure exact length first (zero
+     * allocation), then allocate exact bytes (~5-8 MiB instead of 32 MiB). */
     const size_t half = (size_t)(raw / 2u);
-    uint8_t *code = (uint8_t *)malloc(half);
-    if (!code) return 0;
-    size_t len = lazy_encode_to(px, npix, gray, code, half);
-    if (len == LAZY_OVER) { free(code); ++g_lazy_refused; return 0; }
-    { uint8_t *fit = (uint8_t *)realloc(code, len ? len : 1); if (fit) code = fit; }
+    uint8_t *code = NULL;
+    size_t len = 0u;
+    if (raw > LAZY_EXACT_PASS_BYTES) {
+        len = lazy_encode_to(px, npix, gray, NULL, half);
+        if (len == LAZY_OVER) { ++g_lazy_refused; return 0; }
+        code = (uint8_t *)malloc(len ? len : 1u);
+        if (!code) return 0;
+        if (lazy_encode_to(px, npix, gray, code, (size_t)-1) != len) {
+            free(code);
+            return 0;
+        }
+    } else {
+        code = (uint8_t *)malloc(half);
+        if (!code) return 0;
+        len = lazy_encode_to(px, npix, gray, code, half);
+        if (len == LAZY_OVER) { free(code); ++g_lazy_refused; return 0; }
+        { uint8_t *fit = (uint8_t *)realloc(code, len ? len : 1u); if (fit) code = fit; }
+    }
     if (name >= g_lazy_cap) {
         uint32_t cap = g_lazy_cap ? g_lazy_cap : 1024u;
         while (cap <= name) cap *= 2u;
@@ -250,6 +323,8 @@ int isaac_lazy_tex_defer(uint32_t name, uint32_t target, uint32_t level, uint32_
     t->target = target; t->level = level; t->ifmt = ifmt; t->w = w; t->h = h;
     t->border = border; t->format = format; t->type = type;
     t->len = (uint32_t)len; t->gray = (uint8_t)gray; t->code = code;
+    t->floor_gen = g_cur_floor_gen;
+    t->defer_seq = ++g_defer_seq;
     g_lazy[name] = t;
     ++g_lazy_pending; ++g_lazy_deferred;
     g_lazy_held += len; g_lazy_raw_pending += raw;
@@ -265,7 +340,7 @@ int isaac_lazy_tex_defer(uint32_t name, uint32_t target, uint32_t level, uint32_
 int isaac_lazy_tex_materialize(uint32_t name, isaac_lazy_upload_fn up) {
     lazy_tex *t = lazy_get(name);
     if (!t) return 0;
-    uint32_t row = t->w * 4u, rows = g_lazy_band / row;
+    uint32_t row = t->w * 4u, rows = lazy_band_bytes() / row;
     if (!rows) rows = 1;
     if (rows > t->h) rows = t->h;
     uint8_t *px = (uint8_t *)malloc((size_t)rows * row);
@@ -308,4 +383,159 @@ void isaac_lazy_tex_report(void) {
               "%.1f MB of RGBA held in %.1f MB; %u uploaded at once (code over half)",
               g_lazy_deferred, g_lazy_materialized, g_lazy_raw_materialized / 1048576.0, g_lazy_pending,
               g_lazy_raw_pending / 1048576.0, g_lazy_held / 1048576.0, g_lazy_refused);
+    if (g_drip_count || g_drip_skipped_busy || g_drip_skipped_lowram)
+        isaac_log("[isaac][gl] idle texture drip (floor %u): %u dripped (%.1f MB in %.1f ms), "
+                  "skipped busy %u, skipped lowram %u",
+                  g_cur_floor_gen, g_drip_count, g_drip_bytes / 1048576.0, g_drip_ms,
+                  g_drip_skipped_busy, g_drip_skipped_lowram);
+}
+
+/* ---- Release 32: idle-budgeted floor GPU texture drip -------------------- */
+
+static int preload_tex_mode(void) {
+    if (g_preload_tex_mode < 0) {
+        const char *e = getenv("ISAAC_PRELOAD_TEX");
+        if (e && *e == '0') g_preload_tex_mode = 0;
+        else if (e && *e == '1') g_preload_tex_mode = 1;
+        else g_preload_tex_mode = 2;
+    }
+    return g_preload_tex_mode;
+}
+
+static void lazy_noop_upload(uint32_t target, uint32_t level, uint32_t ifmt, uint32_t w, uint32_t h,
+                             uint32_t border, uint32_t format, uint32_t type,
+                             uint32_t y, uint32_t rows, const uint8_t *px) {
+    (void)target; (void)level; (void)ifmt; (void)w; (void)h;
+    (void)border; (void)format; (void)type; (void)y; (void)rows; (void)px;
+}
+
+void isaac_gl_lazy_set_drip_hooks(isaac_lazy_drip_exec_fn exec_fn, isaac_lazy_devmem_fn devmem_fn) {
+    g_drip_exec_fn = exec_fn;
+    g_drip_devmem_fn = devmem_fn;
+    g_devmem_gb = -2.0;
+}
+
+void isaac_gl_lazy_set_settled(void) {
+    g_settled_defer_seq = g_defer_seq;
+}
+
+void isaac_gl_lazy_drip_reset(void) {
+    g_cur_floor_gen = 0u;
+    g_settled_defer_seq = g_defer_seq;
+    g_drip_scan_pos = 0u;
+    g_drip_exhausted_gen = 0u;
+    g_drip_exhausted_seq = 0u;
+    g_floor_drip_bytes = 0u;
+    g_drip_count = 0u;
+    g_drip_skipped_busy = 0u;
+    g_drip_skipped_lowram = 0u;
+    g_drip_bytes = 0u;
+    g_drip_ms = 0.0;
+    g_preload_tex_mode = -1;
+    g_devmem_gb = -2.0;
+    g_lazy_low_ram = -1;
+}
+
+void isaac_gl_lazy_on_floor(uint32_t floor_gen) {
+    if (floor_gen == g_cur_floor_gen) return;
+    uint32_t prev_gen = g_cur_floor_gen;
+    g_cur_floor_gen = floor_gen;
+    g_floor_drip_bytes = 0u;
+    g_drip_scan_pos = 0u;
+    g_drip_exhausted_gen = 0u;
+    /* Textures deferred during this frame's Level::Init (before isaac_preload_tick
+     * observed the floor transition) belong to the new floor: promote them. */
+    if (floor_gen > 0u && g_lazy_pending && g_defer_seq > g_settled_defer_seq) {
+        for (uint32_t i = 0u; i < g_lazy_cap; ++i) {
+            lazy_tex *t = g_lazy[i];
+            if (t && t->floor_gen == prev_gen && t->defer_seq > g_settled_defer_seq)
+                t->floor_gen = floor_gen;
+        }
+    }
+}
+
+/* Pick the next pending texture eligible for idle drip:
+ * ONLY non-gray textures belonging to the current floor_gen (<= 1 MiB RGBA).
+ * Unrelated boot-loaded sprite sheets (floor_gen == 0), earlier floors, and
+ * white/CJK glyph pages (t->gray != 0) are never dripped.
+ * Always enforces g_floor_drip_bytes + raw <= LAZY_DRIP_FLOOR_CAP_BYTES (12 MiB). */
+static uint32_t lazy_drip_pick(uint64_t *raw_out, int advance) {
+    if (!g_lazy_pending || !g_lazy_cap || !g_cur_floor_gen) return 0u;
+    if (g_floor_drip_bytes >= LAZY_DRIP_FLOOR_CAP_BYTES) return 0u;
+    const uint64_t room = LAZY_DRIP_FLOOR_CAP_BYTES - g_floor_drip_bytes;
+    const uint32_t start = g_drip_scan_pos < g_lazy_cap ? g_drip_scan_pos : 0u;
+
+    for (uint32_t step = 0u; step < g_lazy_cap; ++step) {
+        uint32_t name = start + step;
+        if (name >= g_lazy_cap) name -= g_lazy_cap;
+        const lazy_tex *t = g_lazy[name];
+        if (!t || t->floor_gen != g_cur_floor_gen || t->gray) continue;
+        const uint64_t raw = (uint64_t)t->w * (uint64_t)t->h * 4u;
+        if (raw > LAZY_DRIP_MAX_TEX_BYTES || raw > room) continue;
+        if (advance) g_drip_scan_pos = (name + 1u) % g_lazy_cap;
+        if (raw_out) *raw_out = raw;
+        return name;
+    }
+    return 0u;
+}
+
+int isaac_gl_lazy_drip(double frame_budget_remaining_ms) {
+    if (!isaac_lazy_tex_enabled()) return 0;
+    const int mode = preload_tex_mode();
+    if (mode == 0) return 0;
+    if (!g_lazy_pending || !g_cur_floor_gen) return 0;
+    if (g_floor_drip_bytes >= LAZY_DRIP_FLOOR_CAP_BYTES) return 0;
+    if (g_drip_exhausted_gen == g_cur_floor_gen && g_drip_exhausted_seq == g_defer_seq) return 0;
+
+    if (mode == 2) {
+        if (g_devmem_gb < -1.5)
+            g_devmem_gb = g_drip_devmem_fn ? g_drip_devmem_fn() : -1.0;
+        if (g_devmem_gb > 0.0 && g_devmem_gb < 8.0) {
+            if (!lazy_drip_pick(NULL, 0)) {
+                g_drip_exhausted_gen = g_cur_floor_gen;
+                g_drip_exhausted_seq = g_defer_seq;
+                return 0;
+            }
+            ++g_drip_skipped_lowram;
+            return 0;
+        }
+    }
+
+    if (frame_budget_remaining_ms <= 0.0) {
+        if (!lazy_drip_pick(NULL, 0)) {
+            g_drip_exhausted_gen = g_cur_floor_gen;
+            g_drip_exhausted_seq = g_defer_seq;
+            return 0;
+        }
+        ++g_drip_skipped_busy;
+        return 0;
+    }
+
+    uint64_t raw = 0u;
+    uint32_t name = lazy_drip_pick(&raw, 1);
+    if (!name) {
+        g_drip_exhausted_gen = g_cur_floor_gen;
+        g_drip_exhausted_seq = g_defer_seq;
+        return 0;
+    }
+
+    double elapsed = 0.0;
+    int ok = g_drip_exec_fn ? g_drip_exec_fn(name, &elapsed)
+                            : isaac_lazy_tex_materialize(name, lazy_noop_upload);
+    if (!ok) return 0;
+    ++g_drip_count;
+    g_drip_bytes += raw;
+    g_floor_drip_bytes += raw;
+    g_drip_ms += elapsed;
+    return 1;
+}
+
+void isaac_gl_lazy_drip_stats(isaac_lazy_drip_stats *out) {
+    if (!out) return;
+    out->floor_gen = g_cur_floor_gen;
+    out->drip_count = g_drip_count;
+    out->drip_skipped_busy = g_drip_skipped_busy;
+    out->drip_skipped_lowram = g_drip_skipped_lowram;
+    out->drip_bytes = g_drip_bytes;
+    out->drip_ms = g_drip_ms;
 }

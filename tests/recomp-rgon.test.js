@@ -112,7 +112,7 @@ test('the layer never takes the bridge as a global, and gates REPENTOGON last', 
 });
 
 test('the bridge refuses what is not guest memory and what is not in the image', () => {
-  assert.match(host, /a < 0x1000u \|\| !isaac_is_guest_va\(a\)/);
+  assert.match(host, /a < 0x1000u \|\| !isaac_is_guest_range\(a, n\)/);
   assert.match(host, /if \(!isaac_in_image\(va\)\) return luaL_error\(L, "rgon: call to/);
   assert.match(host, /strstr\(name, "\.\."\)/, 'load() takes a sibling file only');
 });
@@ -164,4 +164,92 @@ test('gate_names.lua is what gate_names.py writes from the REPENTOGON sources, a
   if (!existsSync(exe) || !existsSync(join(game, 'resources', 'scripts')) || !existsSync(join(root, 'third_party', 'REPENTOGON', 'repentogon'))) { t.skip('no executable, game scripts or REPENTOGON sources here: the file is not regenerated'); return; }
   const r = spawnSync('python', ['-I', join(rgon, 'tools', 'gate_names.py'), '--check'], { encoding: 'utf8', timeout: 120000 });
   assert.equal(r.status, 0, (r.stderr || '') + (r.stdout || ''));
+});
+
+// Release 30 (issue #25): REPENTOGON PRE_x_COLLISION table returns ({ Collide, SkipCollisionEffects })
+test('api_hooks.lua decodes PRE_*_COLLISION table returns and guards sync_slot against T.ALWAYS', () => {
+  const hooksLua = readFileSync(join(rgon, 'api_hooks.lua'), 'utf8');
+  assert.ok(hooksLua.includes('local function decode_pre_collision(res)'), 'shared pre-collision return decoder');
+  assert.ok(hooksLua.includes('if res.SkipCollisionEffects == true then return true, ov or 0 end'),
+    'SkipCollisionEffects=true skips effects and defaults physical collision to 0 (collide)');
+  assert.ok(hooksLua.includes('if type(res.Collide) == "boolean" then ov = res.Collide and 0 or 1 end'),
+    'Collide=true -> 0 (collide), Collide=false -> 1 (ignore)');
+  assert.ok(hooksLua.includes('col_self[d], col_pre[d], col_answered[d], col_override[d] = self, pre, false, nil'),
+    're-entrant per-call HandleCollision stack tracks self, pre-id, answered, and override');
+  assert.ok(hooksLua.includes('if id ~= T.ALWAYS and listening[id] then'),
+    'sync_slot never passes T.ALWAYS (0 = MC_NPC_UPDATE) to GetCallbacks');
+  assert.ok(hooksLua.includes('skip, ov = decode_pre_collision(run(M.MC_PRE_SLOT_COLLISION'),
+    'MC_PRE_SLOT_COLLISION uses the same table-return decoder');
+  for (const name of [
+    'MC_PRE_PLAYER_COLLISION', 'MC_PRE_TEAR_COLLISION', 'MC_PRE_FAMILIAR_COLLISION',
+    'MC_PRE_BOMB_COLLISION', 'MC_PRE_PICKUP_COLLISION', 'MC_PRE_KNIFE_COLLISION',
+    'MC_PRE_PROJECTILE_COLLISION', 'MC_PRE_NPC_COLLISION',
+  ]) {
+    assert.ok(hooksLua.includes(`M.${name}`), `CLASSES binds ${name}`);
+  }
+});
+
+// Release 33 (Room 3068 / Fiend Folio REPENTOGON APIs): binary-verified v1.9.7.17 offsets & VAs
+test('R33 RGON APIs implement ColorParams, CopyStatusEffects, and verified FF methods', () => {
+  const objectsLua = readFileSync(join(rgon, 'api_objects.lua'), 'utf8');
+  const gameLua = readFileSync(join(rgon, 'api_game.lua'), 'utf8');
+  const spriteLua = readFileSync(join(rgon, 'api_sprite.lua'), 'utf8');
+  const playerLua = readFileSync(join(rgon, 'api_player.lua'), 'utf8');
+
+  // ColorParams class + Entity:GetColorParams / SetColorParams + Entity:CopyStatusEffects
+  assert.ok(objectsLua.includes('local CP_VEC, CP_SIZE, CP_EMPLACE = 0x1ac, 0x3c, 0x006b8160'),
+    'ColorParams vector offset (0x1ac), record size (0x3c), and _Emplace_reallocate VA (0x006b8160)');
+  assert.ok(objectsLua.includes('rawset(_G, "ColorParams"'), 'ColorParams global constructor');
+  for (const m of [
+    'GetColor', 'SetColor', 'GetPriority', 'SetPriority', 'GetDuration', 'SetDuration',
+    'GetLifespan', 'SetLifespan', 'GetFadeout', 'SetFadeout', 'GetShared', 'SetShared',
+  ]) {
+    assert.ok(objectsLua.includes(`function CP:${m}(`), `ColorParams:${m}`);
+  }
+  assert.ok(objectsLua.includes('method("Entity", "GetColorParams"'), 'Entity:GetColorParams');
+  assert.ok(objectsLua.includes('method("Entity", "SetColorParams"'), 'Entity:SetColorParams');
+  assert.ok(objectsLua.includes('method("Entity", "CopyStatusEffects"'), 'Entity:CopyStatusEffects');
+  assert.ok(objectsLua.includes('local STATUS_LO, STATUS_HI = 0x21001fe0, 0x015d8000'),
+    'verified v1.9.7.17 status effect flag mask');
+  assert.ok(objectsLua.includes('call(0x006ae7a0, dst)'), 'Entity::IsBoss check for boss status cooldown');
+
+  // WaterClipFlags (Entity + GridEntity) & EntityNPC fields
+  assert.ok(objectsLua.includes('call(0x006b6ed0, a, b)'), 'Entity::GetWaterClipInfo VA');
+  assert.ok(objectsLua.includes('r32(r32(a) + 0x18)'), 'GridEntity::GetWaterClipInfo vtable slot 6');
+  for (const cls of ['Entity', 'GridEntity']) {
+    for (const m of ['GetWaterClipFlags', 'SetWaterClipFlags', 'ResetWaterClipFlags']) {
+      assert.ok(objectsLua.includes(`method("${cls}", "${m}"`), `${cls}:${m}`);
+    }
+  }
+  assert.ok(objectsLua.includes('field("EntityNPC", "GetShieldStrength", "SetShieldStrength", 0xc40, "f32")'));
+  assert.ok(objectsLua.includes('field("EntityNPC", "GetDarkRedChampionRegenTimer", nil, 0xc74, "u16")'));
+
+  // Room water, Game:IsErased, EntityFamiliar:GetMultiplier, EntityPickup.GetRandomPickupVelocity
+  assert.ok(gameLua.includes('field("Room", "GetWaterAmount", "SetWaterAmount", 0x7240, "f32")'));
+  assert.ok(gameLua.includes('method("Game", "IsErased"') && gameLua.includes('0x6774c'),
+    'Game:IsErased reads verified Game::_erasedEntities at 0x6774c');
+  assert.ok(gameLua.includes('method("EntityFamiliar", "GetMultiplier"')
+    && gameLua.includes('0x007706e0') && gameLua.includes('0x009305f0') && gameLua.includes('0x007cb6e0'),
+    'EntityFamiliar:GetMultiplier mirrors verified 0x0060dc40');
+  assert.ok(gameLua.includes('T.static(EntityPickup, "EntityPickup", "GetRandomPickupVelocity"')
+    && gameLua.includes('call(0x006ee440,'),
+    'EntityPickup.GetRandomPickupVelocity static registration & Isaac::GetRandomPickupVelocity VA');
+
+  // Sprite overlay helpers & EntityPlayer:GetHeldEntity
+  assert.ok(spriteLua.includes('overlay_event("IsOverlayEventTriggered", 0x0040add0)'));
+  assert.ok(spriteLua.includes('overlay_event("WasOverlayEventTriggered", 0x0040ae70)'));
+  assert.ok(spriteLua.includes('method("Sprite", "StopOverlay"') && spriteLua.includes('method("Sprite", "ContinueOverlay"'));
+  assert.ok(playerLua.includes('method(P, "GetHeldEntity"') && playerLua.includes('+ 0x1410'),
+    'EntityPlayer:GetHeldEntity uses verified v1.9.7.17 offset 0x1410 (0x140c + 4)');
+});
+
+test('R41 (#51): api_data.lua never locks named achievements of mods hidden from REPENTOGON by the gate', () => {
+  const dataLua = readFileSync(join(rgon, 'api_data.lua'), 'utf8');
+  assert.ok(dataLua.includes('local function mod_gated_out(src)')
+    && dataLua.includes('allow[src:lower()] == false'),
+    'mod_gated_out checks explicit gate rejection (R.Allowed[dir] == false) so content-only mods (nil) stay gated');
+  assert.ok(dataLua.includes('if mod_gated_out(x.sourceid) then return true end'),
+    'character_unlocked treats characters from gated-out mods as unlocked');
+  const gatedChecks = [...dataLua.matchAll(/if mod_gated_out\(e\.sourceid\) then/g)];
+  assert.ok(gatedChecks.length >= 3, 'build_gates skips players, items/trinkets/cards/pills, and challenges of gated-out mods');
 });

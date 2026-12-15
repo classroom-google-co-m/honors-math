@@ -69,6 +69,15 @@ int  isaac_fast_inverse_mdct_ok(uint32_t buf_va, uint32_t n, uint32_t f_va, uint
 /* Pure pair loop 0x00aa27b0..0x00aa27f6; zero rejects without guest/output writes. */
 uint32_t isaac_fast_aa2580_pairs(uint32_t frame, uint32_t right, uint32_t source_offset,
                                 uint32_t index, uint32_t zero_bits, uint32_t *last_bits);
+/* Full fast-Huffman decode loop of 0x00aa2580 (ch=2) and std::map<u32>::find (0x00a12280). */
+uint32_t isaac_fast_rbtree_find_u32(uint32_t self_va, uint32_t key_ptr_va);
+int      isaac_fast_aa2580_decode(uint32_t f_va, uint32_t c_va, uint32_t outputs_va,
+                                  uint32_t c_inter_p, uint32_t p_inter_p,
+                                  int32_t len, int32_t *total_decode_io);
+void    *isaac_fast_aa2580_snap(uint32_t f_va, uint32_t outputs_va, uint32_t c_inter_p,
+                                uint32_t p_inter_p, int32_t len);
+void     isaac_fast_aa2580_restore(const void *vp);
+int      isaac_fast_aa2580_equal(const void *vp);
 /* libvorbis mdct_bitreverse's lookup, checked before the lifted body runs */
 int  isaac_fast_vorbis_bitrev_ok(uint32_t init_va, uint32_t x_va);
 int  isaac_fast_quad_copy_ok(uint32_t self_va, uint32_t src_va);
@@ -99,6 +108,12 @@ int  isaac_editfile_gate(uint32_t menu_va);   /* round 52: the page's EDIT FILE 
 /* round 93 (host_shims_win.c): skip the in-between render when the next tick is due */
 int  isaac_render_gate(void);
 void isaac_render_skipped(struct CpuState *s);
+/* Issue #31 (host_shims_crt.c; lift_patches.py BLOCK_PATCHES): guard
+ * GameState / ItemPool / RerunState deserialization against modded or corrupt
+ * save streams. */
+int  isaac_gamestate_count_ok(uint32_t site_va, uint32_t read_bytes,
+                              uint32_t count, uint32_t elem_bytes);
+void isaac_gamestate_load_reject(uint32_t site_va, const char *what);
 /* round 27 (host_fastpath.c): the archive keystream, ArchivedFile::read, the engine Mutex */
 int  isaac_fast_guest_range(uint32_t va, uint32_t len);
 int  isaac_fast_isaac(uint32_t ctx_va, uint32_t *edx_out);
@@ -151,7 +166,7 @@ void recomp_stall_tick(void);
 void recomp_mem_fault(uint32_t addr, unsigned bytes, int write);
 /* Everything the guest may legitimately touch lives below the host base. */
 #ifndef RECOMP_GUEST_LIMIT
-#define RECOMP_GUEST_LIMIT 0x1c000000u   /* = ISAAC_HOST_BASE_VA (isaac_host.h), round 24f */
+#define RECOMP_GUEST_LIMIT 0x07000000u   /* = ISAAC_HOST_BASE_VA (isaac_host.h), R39 */
 #endif
 #define RECOMP_CHECK(a, n, w)                                            \
   do {                                                                   \
@@ -415,7 +430,27 @@ static inline uint64_t recomp_trunc_f64_64(uint64_t a) {
 /* ---- boundary hooks (hand-written / generated stubs) -------------- */
 
 struct CpuState;
+typedef void (*recomp_ic_fn)(struct CpuState *restrict);
 void recomp_call_indirect(struct CpuState *s, uint32_t target);
+void recomp_call_indirect_ic(struct CpuState *restrict s, uint32_t target,
+                             uint32_t *va_slot, recomp_ic_fn *fn_slot);
+#if defined(RECOMP_CALL_IC) && RECOMP_CALL_IC && !defined(RECOMP_NO_IC)
+/* Per-call-site monomorphic inline cache (Release 31, Hog #3). Each lexical
+ * call site gets its own 8-byte .bss slot (_rc_va, _rc_fn). Lifted entry hits
+ * execute a direct call_indirect without entering host_trap.c or dispatch_tbl.c;
+ * diagnostic modes leave _rc_va == 0 so every call takes the slow path. */
+#define recomp_call_indirect(s, target)                                    \
+  do {                                                                     \
+    static uint32_t _rc_va;                                                \
+    static recomp_ic_fn _rc_fn;                                            \
+    uint32_t _rc_t = (uint32_t)(target);                                   \
+    if (__builtin_expect(_rc_t == _rc_va && _rc_t != 0u, 1)) {             \
+      _rc_fn((s));                                                         \
+    } else {                                                               \
+      recomp_call_indirect_ic((s), _rc_t, &_rc_va, &_rc_fn);               \
+    }                                                                      \
+  } while (0)
+#endif
 void recomp_jump_indirect(struct CpuState *s, uint32_t target);
 /* Round 14d, the tail-jump trampoline: a guest jmp that leaves the current
  * lifted function parks its target and returns; the caller (a lifted call

@@ -512,7 +512,8 @@ static struct {
 static unsigned g_thr_n;
 static int g_thr_running;                 /* the round-12 inline runner */
 static jmp_buf g_slice_jmp;
-static int g_slicing;
+int g_isaac_threads_slicing = 0;
+#define g_slicing g_isaac_threads_slicing
 static unsigned g_slice_cur;
 static uint32_t g_slice_cs_last;
 static unsigned g_slice_cs_repeat;
@@ -858,12 +859,7 @@ void isaac_module_report(void) {
  * with no COM state, so S_OK is the honest benign answer for both calls. */
 void imp_ole32__CoInitializeEx(CpuState *restrict cpu) {
     (void)isaac_arg(cpu, 0); (void)isaac_arg(cpu, 1);
-    fprintf(stderr, "[com] CoInitializeEx: edi=%08x esi=%08x esp=%08x "
-                    "[0xdfeb940]=%08x [0xdfeb944]=%08x [0xdfeb948]=%08x "
-                    "[0xdfeb94c]=%08x [0xdfeb950]=%08x [0xdfeb954]=%08x\n",
-            (unsigned)cpu->EDI, (unsigned)cpu->ESI, (unsigned)cpu->ESP,
-            (unsigned)isaac_r32(0x0dfeb940u), (unsigned)isaac_r32(0x0dfeb944u),
-            (unsigned)isaac_r32(0x0dfeb948u), (unsigned)isaac_r32(0x0dfeb94cu),
-            (unsigned)isaac_r32(0x0dfeb950u), (unsigned)isaac_r32(0x0dfeb954u));
+    fprintf(stderr, "[com] CoInitializeEx: edi=%08x esi=%08x esp=%08x\n",
+            (unsigned)cpu->EDI, (unsigned)cpu->ESI, (unsigned)cpu->ESP);
     cpu->EAX = 0;   /* S_OK */
 }

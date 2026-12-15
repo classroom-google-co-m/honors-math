@@ -115,8 +115,8 @@ test('round 37: the web GL wrappers answer from the host cache, the present drai
                       'isaac_glc_fbo_attach(A(0), A(1), 1, A(3), (A(2) << 8) ^ A(4));', 'isaac_glc_tex_image(A(0));', 'isaac_glc_loc_flush(prog);',
                       'isaac_glc_tex_bind(A(0), A(1));', 'isaac_glc_tex_active(A(0));'])
     assert.ok(gl.includes(feed), `the cache is fed by ${feed}`);
-  assert.ok(gl.includes('if (gl_check_mode() || (g_present_count & 63u) == 1u) {'),
-    'the present drains glGetError every 64th frame unless ISAAC_GL_CHECK=1');
+  assert.ok(gl.includes('if (gl_check_mode() || (g_present_count & 511u) == 1u) {'),
+    'the present drains glGetError every 512th frame unless ISAAC_GL_CHECK=1');
   const win = readFileSync(join(hostSrc, 'host_shims_win.c'), 'utf8');
   assert.ok(/if \(isaac_web_yield_enabled\(\)\) \{\s*static double resumed_at;\s*int waited = isaac_yield_js\(/.test(win), 'SwapBuffers yields through isaac_yield_js');
   const yieldStart = win.indexOf('EM_ASYNC_JS(int, isaac_yield_js, (double work), {');
@@ -268,7 +268,16 @@ function liveInputPage() {
       },
     };
   }
-  const window = eventTarget(), canvas = { ...eventTarget(), focus() {} }, saves = { open: false };
+  let rect = { left: 10, top: 20, width: 960, height: 540 }, rectReads = 0;
+  const window = eventTarget();
+  const canvas = {
+    ...eventTarget(),
+    width: 960,
+    height: 540,
+    focus() {},
+    getBoundingClientRect() { rectReads += 1; return rect; },
+  };
+  const saves = { open: false };
   const document = {
     ...eventTarget(), hidden: false,
     getElementById(id) { return id === 'canvas' ? canvas : id === 'saves' ? saves : null; },
@@ -277,7 +286,9 @@ function liveInputPage() {
   new Script(source.slice(source.indexOf('const KEYS = {'), source.indexOf('\nlet m;')))
     .runInNewContext({ window, document, cfg, m, params: new URLSearchParams(''), log() {} });
   return {
-    window, document, saves,
+    window, document, canvas, saves,
+    get rectReads() { return rectReads; },
+    setRect(next) { rect = next; },
     inject: window.isaacInjectKey,
     key(code, down, target = canvas) {
       const event = {
@@ -413,7 +424,7 @@ test('live input: blur and hidden release only physical owners', () => {
 
 test('round 53: draws in the standard quad pattern take one static index buffer, no upload', () => {
   const ca = readFileSync(join(root, 'scripts', 'recomp', 'host', 'src', 'host_gl_clientarrays.c'), 'utf8');
-  assert.ok(ca.includes('int quad = quad_mode() && is_quad_block(isrc, count, type);')
+  assert.ok(ca.includes('scan_indices(indices_va, count, type, quad_mode(), &quad, &ok)')
     && ca.includes('int qready = quad && quad_ibo_ready(type, v0 / 4u + (uint32_t)count / 6u);'), 'a quad block takes the static buffer when it reaches far enough');
   assert.ok(ca.indexOf('if (qready) {') > 0 && ca.indexOf('if (qready) {') < ca.indexOf('iat = ring_put(GL_ELEMENT_ARRAY_BUFFER'), 'the quad path comes before the ring');
   assert.ok(ca.includes('glDrawElements(mode, count, type, (const void *)(uintptr_t)((v0 / 4u) * 6u * type_size(type)));'),
@@ -788,4 +799,1011 @@ test('the FPS readout says how fast the game runs when it runs slow', async () =
   const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
   assert.match(play, /sampleReadout\(readout, \{ frames: f, ticks, ms: t \}\)/, 'the page samples the logic counter');
   assert.match(play, /editMenu\.setFps\(fps, speed\);/, 'and hands the speed to the readout');
+});
+
+test('Release 30 memory leak fixes across web modules: stream decode, log cap, worker cleanup, asset dedup, blob revoke, IDB close', async () => {
+  const rdWeb = (f) => readFileSync(join(root, 'scripts', 'recomp', 'web', f), 'utf8');
+  const boot = rdWeb('boot_web.mjs');
+  const zip = rdWeb('zip.mjs');
+  const menu = rdWeb('menu_overlay.mjs');
+  const browser = rdWeb('mod_browser.mjs');
+  const touch = rdWeb('touch_controls.mjs');
+  const play = rdWeb('play.mjs');
+
+  // 1. boot_web.mjs: decodedHit uses bodyBuffer (no Response.arrayBuffer PartitionAlloc leak), bounded isaacLog, blob revoke, post-run budget shrink
+  assert.ok(boot.includes('c.match(key).then((r) => (r ? bodyBuffer(r) : null))'), 'decodedHit streams via bodyBuffer');
+  assert.ok(!boot.includes('c.match(key).then((r) => (r ? r.arrayBuffer() : null))'), 'no r.arrayBuffer() leak in decodedHit');
+  assert.ok(boot.includes('LOG_MAX') && boot.includes('window.isaacLog.splice('), 'window.isaacLog is bounded');
+  assert.ok(boot.includes('revokeReaderUrl()') && boot.includes('URL.revokeObjectURL(readerBlobUrl)'), 'reader Worker blob URL is revoked');
+  assert.ok(boot.includes('saveRunTrail();\n        if (reader) reader.postMessage({ clear: true, budget: READER_PLAY_BUDGET });')
+    || /saveRunTrail\(\);[\s\S]{0,80}reader\.postMessage\(\{ clear: true, budget: READER_PLAY_BUDGET \}\)/.test(boot),
+    'Worker budget shrinks back to READER_PLAY_BUDGET once runRecording finishes');
+
+  // 2. zip.mjs: deflated unzip streams without Blob/Response.arrayBuffer and decodes real deflated zip accurately
+  assert.ok(!zip.includes('new Response(new Blob('), 'zip.mjs avoids Blob+Response.arrayBuffer PartitionAlloc leak');
+  const { unzip, zipStore, crc32 } = await import('../scripts/recomp/web/zip.mjs');
+  const { deflateRawSync } = await import('node:zlib');
+  const payload = Buffer.from('hello fiend folio deflated entry '.repeat(50));
+  const comp = deflateRawSync(payload);
+  const nameBuf = Buffer.from('mod/main.lua');
+  const crc = crc32(payload);
+  const lh = Buffer.alloc(30);
+  lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(8, 8);
+  lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(payload.length, 22); lh.writeUInt16LE(nameBuf.length, 26);
+  const cd = Buffer.alloc(46);
+  cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(8, 10);
+  cd.writeUInt32LE(crc, 16); cd.writeUInt32LE(comp.length, 20); cd.writeUInt32LE(payload.length, 24); cd.writeUInt16LE(nameBuf.length, 28);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(46 + nameBuf.length, 12); eocd.writeUInt32LE(30 + nameBuf.length + comp.length, 16);
+  const zipBuf = Buffer.concat([lh, nameBuf, comp, cd, nameBuf, eocd]);
+  const entries = await unzip(zipBuf.buffer.slice(zipBuf.byteOffset, zipBuf.byteOffset + zipBuf.byteLength));
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].name, 'mod/main.lua');
+  assert.deepEqual(Buffer.from(entries[0].bytes), payload);
+  assert.ok(zipStore([{ name: 'a.txt', bytes: new Uint8Array([1, 2, 3]) }]) instanceof Blob);
+
+  // 3. menu_overlay.mjs / mod_browser.mjs / touch_controls.mjs: shared menuAssets pool, revokeObjectURL, ImageBitmap.close
+  assert.ok(menu.includes('sharedMenuPool(') && menu.includes('URL.revokeObjectURL(url)'), 'menu_overlay deduplicates assets and revokes blob URLs');
+  assert.ok(browser.includes('URL.revokeObjectURL(url)'), 'mod_browser revokes blob URLs');
+  assert.ok(touch.includes('URL.revokeObjectURL(url)') && touch.includes('bm.close()'), 'touch_controls revokes blob URLs and closes ImageBitmaps on destroy');
+
+  // 4. play.mjs: every openStore() caller closes its IDBDatabase handle
+  const openCalls = (play.match(/await openStore\(\)/g) || []).length;
+  const closeCalls = (play.match(/db\.close\(\)/g) || []).length;
+  assert.ok(openCalls >= 10 && closeCalls >= openCalls, `every openStore() (${openCalls}) has a matching db.close() (${closeCalls})`);
+});
+
+test('Release 31: web JS boundary optimizations preserve semantics while eliminating idle work', async () => {
+  const rdWeb = (f) => readFileSync(join(root, 'scripts', 'recomp', 'web', f), 'utf8');
+  const boot = rdWeb('boot_web.mjs');
+  const play = rdWeb('play.mjs');
+
+  // 1. Factored STOP_LINE in boot_web.mjs matches all fatal stop lines and ignores routine logs
+  const m = boot.match(/const STOP_LINE = \/(.+)\/;/);
+  assert.ok(m, 'STOP_LINE present in boot_web.mjs');
+  const stopRe = new RegExp(m[1]);
+  for (const hit of [
+    '[isaac][TRAP] out of bounds',
+    '[isaac] ==== STOPPING ====',
+    '[isaac] reason: bad call',
+    '[isaac][c++] throw of 0x123 from 0x456: no catch',
+    '[isaac][c++] _CxxThrowException',
+    '[isaac][crt] abort()',
+    '[isaac][k32] TerminateProcess(1)',
+    '[isaac][heap] OUT OF MEMORY (1000000 bytes)',
+    '[isaac][heap] double free at 0x1000',
+    '[isaac][lua] call stack exhausted',
+  ]) assert.ok(stopRe.test(hit), `STOP_LINE matches ${hit}`);
+  for (const miss of [
+    '[isaac][gl] frame 120',
+    '[isaac][fs] pread 1048576 bytes',
+    'plain console warning without prefix',
+  ]) assert.ok(!stopRe.test(miss), `STOP_LINE ignores ${miss}`);
+  assert.ok(boot.includes("s.indexOf('[isaac]') < 0 || !STOP_LINE.test(s)"), 'console.warn fast-rejects non-[isaac] warnings');
+  assert.ok(boot.includes('const logVisible = !!(logEl && !hooks.onLog && !logEl.hidden);'), 'boot_web skips hidden #log DOM writes on play.html');
+  assert.ok(boot.includes('if (fr > 0 && fr === padIdleFrame) return null;'), 'cfg.isaacPadState short-circuits idle slots within a frame');
+
+  // 2. createMenuTag skips redundant el.hidden DOM writes when already hidden
+  const { createMenuTag } = await import('../scripts/recomp/web/menu_overlay.mjs');
+  let hiddenWrites = 0, hiddenVal = false;
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    createElement: () => {
+      const el = {
+        style: {}, width: 0, height: 0,
+        getContext: () => ({ imageSmoothingEnabled: true, clearRect() {}, drawImage() {}, save() {}, restore() {}, translate() {}, rotate() {}, scale() {} }),
+      };
+      Object.defineProperty(el, 'hidden', {
+        get() { return hiddenVal; },
+        set(v) { hiddenVal = !!v; hiddenWrites++; },
+      });
+      return el;
+    },
+  };
+  try {
+    const stage = { appendChild() {} };
+    const tag = createMenuTag({ stage, assetsUrl: 'unused://r31-test', at: [10, 10], lines: () => ['A', 'B'] });
+    assert.equal(hiddenWrites, 1, 'initial surface hides canvas once');
+    hiddenWrites = 0;
+    for (let i = 0; i < 10; i++) tag.setShown(false);
+    assert.equal(hiddenWrites, 0, 'repeated setShown(false) while hidden performs zero DOM writes');
+  } finally {
+    globalThis.document = origDoc;
+  }
+
+  // 3. createPads calls now() only once per cache miss and reuses empty array when no pads are connected
+  const { createPads } = await import('../scripts/recomp/web/gamepad.mjs');
+  let nowCalls = 0, t = 0;
+  const pads = createPads(() => [null, null, null, null], { memoMs: 2, idleMs: 500, now: () => { nowCalls++; return t; } });
+  assert.equal(pads.state(0), null);
+  assert.equal(nowCalls, 1, 'cache miss reads now() once instead of twice');
+  assert.equal(pads.state(1), null);
+  assert.equal(nowCalls, 2, 'cache hit reads now() once');
+
+  // 4. play.mjs desktop & live-run polling guards
+  const touchCheckAt = play.indexOf('if (!touchOn) { sticksTag.setShown(false); return; }');
+  const readTouchAt = play.indexOf('const ts = readTouchState();', touchCheckAt);
+  assert.ok(touchCheckAt > 0 && readTouchAt > touchCheckAt, 'refreshPageTags bails on desktop before readTouchState()');
+  assert.ok(play.includes('if (!paper && !padHadPaper && !onMods)'), '50 ms menu gamepad poller bails during live gameplay');
+  assert.ok(play.includes('if (STATS) {') && play.includes('fpsEl.textContent = line;'), 'hidden #fps/#status DOM writes guarded by STATS');
+  assert.ok(play.includes('if (x !== lastVx || y !== lastVy)'), 'menuView caches camera string across identical polls');
+  assert.ok(play.includes('if (!stages.boot.done && line.indexOf(\'isaac_boot_init -> \') >= 0'), 'hooks.onLog skips boot regex after boot finishes');
+});
+
+test('R33 smoothness: cached canvasRect, onKey canvas fast-path, fps-viewer unchanged-text guard, synchronous ambient hook & readyTimer teardown', async () => {
+  // 1. boot_web.mjs caches canvasRect across consecutive mousemoves and invalidates on resize/scroll/fullscreenchange
+  const page = liveInputPage();
+  for (let i = 0; i < 10; i++) {
+    page.canvas.dispatch('mousemove', { clientX: 10 + i * 10, clientY: 20 + i * 5 });
+  }
+  assert.equal(page.rectReads, 1, '10 consecutive mousemoves read getBoundingClientRect only once');
+  assert.deepEqual(page.drain(), [[2, 90, 45, 0]], 'coalesced mousemove maps client coordinates accurately');
+
+  // resize invalidates cached rect
+  page.setRect({ left: 0, top: 0, width: 480, height: 270 });
+  page.window.dispatch('resize');
+  page.canvas.dispatch('mousemove', { clientX: 120, clientY: 135 });
+  assert.equal(page.rectReads, 2, 'resize invalidates cached canvasRect');
+  assert.deepEqual(page.drain(), [[2, 240, 270, 0]], 'post-resize coordinates use refreshed rect');
+
+  // fullscreenchange and scroll also invalidate cached rect
+  page.document.dispatch('fullscreenchange');
+  page.canvas.dispatch('mousemove', { clientX: 60, clientY: 60 });
+  assert.equal(page.rectReads, 3, 'fullscreenchange invalidates cached canvasRect');
+  page.drain();
+  page.window.dispatch('scroll');
+  page.canvas.dispatch('mousemove', { clientX: 60, clientY: 60 });
+  assert.equal(page.rectReads, 4, 'scroll invalidates cached canvasRect');
+  page.drain();
+
+  // zero-sized rect is never cached and emits no NaN mousemove event
+  page.setRect({ left: 0, top: 0, width: 0, height: 0 });
+  page.window.dispatch('resize');
+  page.canvas.dispatch('mousemove', { clientX: 50, clientY: 50 });
+  assert.deepEqual(page.drain(), [], 'zero-sized rect emits no NaN mousemove');
+  page.setRect({ left: 0, top: 0, width: 960, height: 540 });
+  page.canvas.dispatch('mousemove', { clientX: 480, clientY: 270 });
+  assert.equal(page.rectReads, 6, 'zero-sized rect was not cached so next move re-reads');
+  assert.deepEqual(page.drain(), [[2, 480, 270, 0]]);
+
+  // 2. onKey fast-paths target === canvasEl without calling closest(), while still gating non-canvas inputs & open saves
+  let canvasClosestCalls = 0;
+  page.canvas.closest = () => { canvasClosestCalls += 1; return null; };
+  page.key('KeyW', true, page.canvas);
+  page.key('KeyW', false, page.canvas);
+  assert.equal(canvasClosestCalls, 0, 'gameplay keypresses on canvas skip target.closest()');
+  assert.equal(page.drain().length, 2, 'canvas keypresses still deliver keydown + keyup');
+  const inputTarget = { closest: (sel) => (sel.includes('input') ? {} : null) };
+  page.key('KeyW', true, inputTarget);
+  assert.deepEqual(page.drain(), [], 'non-canvas input target is still suppressed');
+  page.saves.open = true;
+  page.key('KeyW', true, page.canvas);
+  assert.deepEqual(page.drain(), [], 'open saves dialog still suppresses canvas keys');
+  page.saves.open = false;
+
+  // 3. menu_overlay.mjs #fps-viewer short-circuits redraws when readout text is unchanged
+  const { createEditFileMenu } = await import('../scripts/recomp/web/menu_overlay.mjs');
+  const origDoc = globalThis.document;
+  const origImage = globalThis.Image;
+  const origCreateUrl = URL.createObjectURL;
+  const origRevokeUrl = URL.revokeObjectURL;
+  let fpsClears = 0, fpsDraws = 0, fpsHiddenWrites = 0;
+  const canvases = [];
+  globalThis.document = {
+    createElement: () => {
+      let hiddenVal = false;
+      const el = {
+        id: '', style: {}, width: 0, height: 0,
+        getContext: () => ({
+          imageSmoothingEnabled: true,
+          globalCompositeOperation: 'source-over',
+          fillStyle: '',
+          fillRect() {},
+          clearRect() { if (el.id === 'fps-viewer') fpsClears += 1; },
+          drawImage() { if (el.id === 'fps-viewer') fpsDraws += 1; },
+        }),
+      };
+      Object.defineProperty(el, 'hidden', {
+        get() { return hiddenVal; },
+        set(v) { hiddenVal = !!v; if (el.id === 'fps-viewer') fpsHiddenWrites += 1; },
+      });
+      canvases.push(el);
+      return el;
+    },
+  };
+  globalThis.Image = class FakeImage {
+    constructor() { this.width = 16; this.height = 16; }
+    set src(_v) { queueMicrotask(() => { if (this.onload) this.onload(); }); }
+  };
+  URL.createObjectURL = () => 'blob:r33-test';
+  URL.revokeObjectURL = () => {};
+  try {
+    // Minimal BMFont v3 binary with '0'..'9'
+    const charsBlock = new Uint8Array(10 * 20);
+    const dv = new DataView(charsBlock.buffer);
+    for (let i = 0; i < 10; i++) {
+      const p = i * 20;
+      dv.setUint32(p, 48 + i, true);
+      dv.setUint16(p + 8, 8, true);
+      dv.setUint16(p + 10, 10, true);
+      dv.setInt16(p + 16, 8, true);
+    }
+    const fnt = new Uint8Array(4 + 5 + charsBlock.length);
+    fnt.set([66, 77, 70, 3, 4], 0);
+    new DataView(fnt.buffer).setUint32(5, charsBlock.length, true);
+    fnt.set(charsBlock, 9);
+    const menuJson = new TextEncoder().encode(JSON.stringify({
+      sheet: 'sheet.png', paper: 'paper.png', cursor: 'cursor.png',
+      font: { png: 'font.png', fnt: 'font.fnt' },
+      colours: { ink: [54, 47, 45] },
+      rects: { prompt_at: [0, 0], prompt_paper: [0, 0, 100, 80], cursor: [0, 0, 8, 8] },
+    }));
+    const readAsset = async (name) => name === 'menu.json' ? menuJson : name === 'font.fnt' ? fnt : new Uint8Array([1]);
+    const edit = createEditFileMenu({ stage: { appendChild() {} }, canvas: {}, readAsset, actions: {}, injectKey() {} });
+    await edit.preload();
+    edit.toggleFps();
+    fpsHiddenWrites = 0;
+    edit.setFps(60, null);
+    assert.equal(fpsClears, 1, 'first FPS sample paints #fps-viewer once');
+    assert.ok(fpsDraws > 0, 'first FPS sample draws digits');
+    const drawsAfterFirst = fpsDraws;
+    for (let i = 0; i < 10; i++) edit.setFps(59.8 + (i % 2) * 0.2, null); // all round to "60"
+    assert.equal(fpsClears, 1, 'unchanged readout text ("60") performs zero clearRects');
+    assert.equal(fpsDraws, drawsAfterFirst, 'unchanged readout text performs zero drawImage calls');
+    assert.equal(fpsHiddenWrites, 0, 'already-visible #fps-viewer performs zero hidden DOM writes');
+    edit.setFps(48, 0.8);
+    assert.equal(fpsClears, 2, 'changed readout text ("48 80%") redraws #fps-viewer once');
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.Image = origImage;
+    URL.createObjectURL = origCreateUrl;
+    URL.revokeObjectURL = origRevokeUrl;
+  }
+
+  // 4. boot_web.mjs + play.mjs wire hooks.onPresent (synchronous #ambient, no rAF) & hooks.onDone (clears readyTimer)
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
+  assert.ok(boot.includes('if (hooks.onPresent) hooks.onPresent(n);'), 'boot_web.mjs notifies hooks.onPresent synchronously during present');
+  assert.ok(boot.includes('if (hooks.onDone) hooks.onDone(done);'), 'boot_web.mjs notifies hooks.onDone immediately on completion');
+  assert.ok(boot.includes('}, { passive: true });'), 'boot_web.mjs registers passive mousemove listener');
+  const ambientStart = play.indexOf('(function ambientLight()');
+  assert.ok(ambientStart > 0, 'ambientLight block found');
+  const ambientSlice = play.slice(ambientStart, play.indexOf('$(\'copylog-btn\')', ambientStart));
+  assert.ok(ambientSlice.includes('hooks.onPresent = (n) =>'), 'play.mjs #ambient copies inside hooks.onPresent');
+  assert.ok(!ambientSlice.includes('requestAnimationFrame'), 'play.mjs #ambient no longer runs an independent rAF loop');
+  assert.ok(play.includes('hooks.onDone = handleDone;'), 'play.mjs wires hooks.onDone for zero-poll completion handling');
+  assert.ok(play.includes('if (gameReady) stopReadyTimer();'), 'play.mjs clears the 500 ms readiness timer once gameReady is true');
+});
+
+test('R34: play.html uses 4 pixel-exact lossless WebP data URIs and page_assets.py encodes deterministic MP3 menu sounds', () => {
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  assert.ok(!html.includes(']]>'), 'play.html has no XML CDATA terminator');
+  assert.equal((html.match(/data:image\/png;base64,/g) || []).length, 0, 'play.html has no leftover PNG data URIs');
+  const webps = [...html.matchAll(/data:image\/webp;base64,([A-Za-z0-9+/=]+)/g)];
+  assert.equal(webps.length, 4, 'play.html carries all 4 inline lossless WebP assets');
+  for (const m of webps) {
+    const buf = Buffer.from(m[1], 'base64');
+    assert.equal(buf.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(buf.subarray(8, 16).toString('ascii'), 'WEBPVP8L', 'inline WebP is lossless VP8L');
+  }
+  const pa = readFileSync(join(root, 'scripts', 'recomp', 'assets', 'page_assets.py'), 'utf8');
+  assert.ok(pa.includes('def encode_menu_sound_mp3(') && pa.includes('-c:a", "libmp3lame", "-q:a", "4"'), 'page_assets.py encodes menu WAVs to universal MP3 VBR -q:a 4');
+});
+
+function buildPlayDom(search = '') {
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  const elements = new Map();
+  const main = { requestFullscreen: async () => {}, appendChild() {}, insertBefore() {} };
+  for (const [, tag, id] of html.matchAll(/(<[^>]*\bid="([^"]+)"[^>]*>)/g)) {
+    const classes = new Set(), listeners = new Map();
+    const attributes = new Map([...tag.matchAll(/\b([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v]));
+    const el = {
+      hidden: /\bhidden\b/.test(tag), open: false, style: {}, textContent: '', title: '',
+      classList: {
+        add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c),
+        toggle: (c, f = !classes.has(c)) => { if (f) classes.add(c); else classes.delete(c); return f; },
+      },
+      setAttribute: (k, v) => attributes.set(k, String(v)),
+      removeAttribute: (k) => attributes.delete(k),
+      getAttribute: (k) => attributes.get(k) ?? null,
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      focus() {},
+      getContext: () => null,
+      closest: (sel) => sel === 'main' ? main : null,
+      click() { for (const fn of listeners.get('click') || []) fn(); },
+    };
+    elements.set(id, el);
+  }
+  const document = {
+    hidden: false,
+    baseURI: `https://game.invalid/play.html${search}`,
+    getElementById: (id) => elements.get(id) || null,
+    createElement: () => ({ getContext: (kind) => kind === 'webgl2' ? { getExtension: () => null } : null }),
+    addEventListener() {},
+  };
+  return { elements, document };
+}
+
+function playSourceForVm() {
+  return readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8')
+    .replace(/^import .+ from '.+';\r?$/gm, '')
+    .replace("import('./boot_web.mjs')", '__importBoot()');
+}
+
+test('R35 #35: missing JSPI or WebGL 2 shows Browser not supported cleanly without TDZ error or 25% freeze', async () => {
+  const source = playSourceForVm();
+  for (const mode of ['no-jspi', 'no-webgl2']) {
+    const { elements, document } = buildPlayDom();
+    if (mode === 'no-webgl2') document.createElement = () => ({ getContext: () => null });
+    let reloaded = 0, fetches = 0, bootImports = 0;
+    const portableData = { onProgress: () => { throw new Error('stale onProgress should be cleared'); } };
+    const window = {
+      __isaacPortableData: portableData,
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 100 }] },
+        index: [],
+        progress: () => ({ received: 100, total: 100 }),
+        bytesFor: async () => new Uint8Array(),
+      },
+      addEventListener() {},
+      isaacLog: ['stale log'],
+    };
+    const loc = new URL('https://game.invalid/play.html');
+    loc.reload = () => { reloaded += 1; };
+    const context = {
+      window, document, location: loc,
+      navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1' },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: mode === 'no-jspi' ? {} : { Suspending() {}, promising: (fn) => fn },
+      fetch: async () => { fetches += 1; throw new Error('fetch must not run'); },
+      requestAnimationFrame: () => {},
+      setInterval: () => {},
+      __importBoot: async () => { bootImports += 1; },
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}),
+      createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }),
+      createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+
+    assert.equal(elements.get('error').hidden, false, `${mode}: #error panel is visible`);
+    assert.equal(elements.get('error-title').textContent, 'Browser not supported');
+    if (mode === 'no-jspi') {
+      assert.match(elements.get('error-text').textContent, /JSPI/);
+      assert.match(elements.get('error-text').textContent, /iOS 18 Safari/);
+      assert.match(elements.get('error-text').textContent, /Chrome 137\+/);
+      assert.match(elements.get('error-text').textContent, /Safari 27/);
+    } else {
+      assert.match(elements.get('error-text').textContent, /WebGL 2/);
+    }
+    for (const id of ['bar', 'percentage', 'loader-isaac', 'status', 'errlog', 'copylog-btn', 'issue-btn']) {
+      assert.equal(elements.get(id).hidden, true, `${mode}: #${id} is hidden`);
+    }
+    assert.equal(portableData.onProgress, null, `${mode}: clears portable onProgress so loader never freezes at 25%`);
+    assert.equal(fetches, 0, `${mode}: makes zero fetches`);
+    assert.equal(bootImports, 0, `${mode}: never imports boot_web.mjs`);
+    elements.get('reload-btn').click();
+    assert.equal(reloaded, 1, `${mode}: Reload button works`);
+    elements.get('dismiss-btn').click();
+    assert.equal(elements.get('error').hidden, true, `${mode}: Dismiss button hides #error`);
+  }
+});
+
+test('R35 #33/#34: play.mjs streams boot.wasm, retries adaptive WebAssembly.Memory on RangeError, and defers startPrefetch', async () => {
+  const source = playSourceForVm();
+
+  // Case 1: Low-RAM mobile with streamFor + Memory RangeError retry cascade + deferred startPrefetch
+  {
+    const { elements, document } = buildPlayDom();
+    const frames = [];
+    let streamForCalls = 0, bytesForCalls = 0, startPrefetchCalls = 0, compileStreamingCalls = 0, instantiateCalls = 0;
+    const memAttempts = [];
+    const fakeModule = { tag: 'compiled-wasm' };
+    const fakeInstance = { exports: { _isaac_run_boot() {} } };
+    const streamedBytes = [];
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 12 }] },
+        index: [],
+        progress: () => ({ received: 12, total: 12 }),
+        streamFor: (rel) => {
+          assert.equal(rel, 'boot.wasm');
+          streamForCalls += 1;
+          const chunks = [new Uint8Array([0, 97, 115, 109, 1, 0]), new Uint8Array([0, 0, 1, 2, 3, 4])];
+          let i = 0;
+          return new ReadableStream({
+            pull(c) { if (i < chunks.length) c.enqueue(chunks[i++]); else c.close(); },
+          });
+        },
+        bytesFor: async () => { bytesForCalls += 1; return new Uint8Array(12); },
+        startPrefetch: () => { startPrefetchCalls += 1; return true; },
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    function FakeMemory(desc) {
+      memAttempts.push([desc.initial, desc.maximum]);
+      if (memAttempts.length <= 2) throw new RangeError('Out of memory: Cannot allocate Wasm memory for new instance');
+      this.desc = desc;
+    }
+    function FakeModule() {}
+    FakeModule.imports = (mod) => mod === fakeModule ? [{ module: 'env', name: 'memory', kind: 'memory' }] : [];
+    const context = {
+      window, document, location: new URL('https://game.invalid/play.html'),
+      navigator: { deviceMemory: 4, userAgent: 'Mozilla/5.0 (Linux; Android 10) Chrome/137.0.0.0 Mobile' },
+      URL, URLSearchParams, TextEncoder, TextDecoder, Response, ReadableStream, console,
+      performance: { now: () => 0 },
+      WebAssembly: {
+        Suspending() {}, promising: (fn) => fn,
+        Memory: FakeMemory,
+        Module: FakeModule,
+        async compileStreaming(resp) {
+          compileStreamingCalls += 1;
+          assert.equal(resp.headers.get('Content-Type'), 'application/wasm');
+          const rd = resp.body.getReader();
+          for (;;) {
+            const c = await rd.read();
+            if (c.done) break;
+            streamedBytes.push(...c.value);
+          }
+          return fakeModule;
+        },
+        async instantiate(mod, info) {
+          instantiateCalls += 1;
+          assert.equal(mod, fakeModule);
+          assert.ok(info && info.env && info.env.memory instanceof FakeMemory);
+          return fakeInstance; // bare WebAssembly.Instance (spec return for Module overload)
+        },
+      },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      requestAnimationFrame: (fn) => frames.push(fn),
+      setInterval: () => {},
+      __importBoot: async () => {},
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}),
+      createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }),
+      createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+
+    const hooks = window.isaacPageHooks;
+    assert.equal(typeof hooks.prepareWasm, 'function');
+    const cfg = {};
+    await hooks.prepareWasm(cfg);
+    assert.equal(streamForCalls, 1, 'uses portable.streamFor("boot.wasm")');
+    assert.equal(bytesForCalls, 0, 'does not allocate full contiguous boot.wasm via bytesFor');
+    assert.equal(compileStreamingCalls, 1);
+    assert.deepEqual(streamedBytes, [0, 97, 115, 109, 1, 0, 0, 0, 1, 2, 3, 4]);
+    assert.equal(window.isaacWasmStreamed, true);
+    assert.deepEqual(memAttempts, [[3584, 16384], [3072, 12288], [2560, 8192]]);
+    assert.ok(cfg.wasmMemory instanceof FakeMemory);
+    assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
+      initialPages: 2560, maximumPages: 8192, initialMiB: 160, maximumMiB: 512, lowRam: true, lowRamTier: 1, retries: 2,
+    });
+    assert.equal(startPrefetchCalls, 0, 'Stream B prefetch stays deferred during compile & memory allocation');
+
+    const instResult = await new Promise((resolve) => {
+      hooks.instantiateWasm({ env: { memory: cfg.wasmMemory } }, (instance, mod) => resolve({ instance, mod }));
+    });
+    assert.equal(instantiateCalls, 1);
+    assert.equal(compileStreamingCalls, 1, 'reuses precompiled module without recompiling');
+    assert.equal(instResult.instance, fakeInstance);
+    assert.equal(instResult.mod, fakeModule);
+
+    await hooks.beforeMain({ isaacAudio: null });
+    assert.equal(startPrefetchCalls, 1, 'starts Stream B prefetch once host boot succeeds (beforeMain)');
+    assert.equal(elements.get('error').hidden, true);
+  }
+
+  // Case 2: Desktop fallback (no streamFor) compiles via bytesFor + detaches ArrayBuffer + desktop 384/2048 tier
+  {
+    const { document } = buildPlayDom();
+    const rawBuf = new ArrayBuffer(16);
+    const rawView = new Uint8Array(rawBuf);
+    const fakeModule = { tag: 'fallback-wasm' };
+    const memAttempts = [];
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+        index: [],
+        progress: () => ({ received: 16, total: 16 }),
+        bytesFor: async () => rawView,
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    function FakeMemory(desc) { memAttempts.push([desc.initial, desc.maximum]); this.desc = desc; }
+    function FakeModule() {}
+    FakeModule.imports = () => [{ module: 'env', name: 'memory', kind: 'memory' }];
+    const context = {
+      window, document, location: new URL('https://game.invalid/play.html'),
+      navigator: { deviceMemory: 16, userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/137.0.0.0' },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: {
+        Suspending() {}, promising: (fn) => fn,
+        Memory: FakeMemory,
+        Module: FakeModule,
+        compile: async (bytes) => { assert.equal(bytes.byteLength, 16); return fakeModule; },
+      },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      requestAnimationFrame: () => {},
+      setInterval: () => {},
+      __importBoot: async () => {},
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}),
+      createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }),
+      createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+
+    const cfg = {};
+    await window.isaacPageHooks.prepareWasm(cfg);
+    assert.equal(window.isaacWasmStreamed, false);
+    if (typeof ArrayBuffer.prototype.transfer === 'function') {
+      assert.equal(rawBuf.detached, true, 'fallback compile detaches raw boot.wasm ArrayBuffer before WebAssembly.Memory');
+    }
+    assert.deepEqual(memAttempts, [[6144, 32767]]);
+    assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
+      initialPages: 6144, maximumPages: 32767, initialMiB: 384, maximumMiB: 2047, lowRam: false, lowRamTier: 0, retries: 0,
+    });
+  }
+
+  // Case 3: boot_web.mjs sets ISAAC_LOW_RAM=1 before URL param overrides, calls hooks.prepareWasm, and releases portable boot early
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  const lowRamIdx = boot.indexOf("cfg.ENV.ISAAC_LOW_RAM = '1';");
+  const paramLoopIdx = boot.indexOf("for (const [k, v] of params) if (k.startsWith('ISAAC_'))");
+  assert.ok(lowRamIdx > 0 && paramLoopIdx > lowRamIdx, 'ISAAC_LOW_RAM auto-detection runs before URL param overrides');
+  const prepIdx = boot.indexOf('if (typeof hooks.prepareWasm === \'function\') await hooks.prepareWasm(cfg);');
+  const modIdx = boot.indexOf('m = await Module(cfg);');
+  assert.ok(prepIdx > 0 && modIdx > prepIdx, 'hooks.prepareWasm(cfg) runs immediately before Module(cfg)');
+  const relIdx = boot.indexOf('releasePortableBoot();');
+  const runBootIdx = boot.indexOf('m._isaac_run_boot(1)');
+  assert.ok(relIdx > 0 && runBootIdx > relIdx, 'releasePortableBoot() frees Stream A chunks before _isaac_run_boot(1)');
+});
+
+test('R35: recipe.js rejects cleanly when WebCodecs AudioDecoder is unavailable', async () => {
+  const src = readFileSync(join(root, 'scripts', 'recomp', 'web', 'recipe.js'), 'utf8');
+  const ctx = { Uint8Array, Uint16Array, Uint32Array, Int16Array, Float32Array, DataView, ArrayBuffer, Promise, Error, Math };
+  new Script(src).runInNewContext(ctx);
+  // Minimal valid v2 recipe with 1 head + 1 segment (kind 1) containing 1 Vorbis part (kind 3) and 1 packet
+  const bytes = [];
+  const u8 = (v) => bytes.push(v & 255);
+  const u16 = (v) => { u8(v); u8(v >>> 8); };
+  const u32 = (v) => { u8(v); u8(v >>> 8); u8(v >>> 16); u8(v >>> 24); };
+  u8(82); u8(87); u8(2);      // "RW", version 2
+  u32(4); u16(1);             // outLen=4, nseg=1
+  u8(1);                      // 1 head
+  u8(1); u32(44100); u32(2); u8(1); u8(2); // ch=1, rate=44100, desc=[1,2]
+  u8(1);                      // segment kind 1
+  u32(4); u32(1); u8(0); u16(1); // segLen=4, key=1, skip=0, nparts=1
+  u8(3);                      // part kind 3 (Vorbis)
+  u8(1); u32(2); u32(0); u32(4); u32(0); u8(0); u32(1); u32(2); // ch=1, fr=2, sk=0, tk=4, lead=0, hidx=0, npk=1, vcl=2
+  u8(1); u8(0xaa);            // 1 packet of length 1 (LEB128 1, byte 0xaa)
+  await assert.rejects(
+    () => ctx.isaacRecipeDecode(new Uint8Array(bytes)),
+    /WebCodecs AudioDecoder \(Vorbis\) is not supported/,
+  );
+});
+
+test('R36 #36: compilePortableWasm catches compileStreaming ReadableStream error and falls back to bytesFor + WebAssembly.compile', async () => {
+  const source = playSourceForVm();
+  const { elements, document } = buildPlayDom();
+  const rawBuf = new ArrayBuffer(16);
+  const rawView = new Uint8Array(rawBuf);
+  const fakeModule = { tag: 'fallback-after-stream-fail' };
+  let bytesForCalls = 0, compileCalls = 0;
+  const window = {
+    __isaacPortableData: {},
+    isaacPortable: {
+      manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+      index: [],
+      progress: () => ({ received: 16, total: 16 }),
+      lastStreamError: 'piece 0:0: HTTP 503',
+      streamFor: () => new ReadableStream({ pull(c) { c.error(new Error('piece 0:0: HTTP 503')); } }),
+      bytesFor: async () => { bytesForCalls += 1; return rawView; },
+    },
+    addEventListener() {},
+    isaacLog: [],
+  };
+  function FakeMemory(desc) { this.desc = desc; }
+  function FakeModule() {}
+  FakeModule.imports = () => [{ module: 'env', name: 'memory', kind: 'memory' }];
+  const context = {
+    window, document, location: new URL('https://game.invalid/play.html'),
+    navigator: { deviceMemory: 8, userAgent: 'Mozilla/5.0 (X11; CrOS x86_64) Chrome/150.0.0.0' },
+    URL, URLSearchParams, TextEncoder, TextDecoder, Response, ReadableStream, console,
+    performance: { now: () => 0 },
+    WebAssembly: {
+      Suspending() {}, promising: (fn) => fn,
+      Memory: FakeMemory,
+      Module: FakeModule,
+      compileStreaming: async () => {
+        throw new Error('WebAssembly compilation aborted: Network error: Failed to read from a ReadableStream.');
+      },
+      compile: async (bytes) => { compileCalls += 1; assert.equal(bytes.byteLength, 16); return fakeModule; },
+    },
+    fetch: async () => { throw new Error('unexpected fetch'); },
+    requestAnimationFrame: () => {},
+    setInterval: () => {},
+    __importBoot: async () => {},
+    createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+    createPaperMenu: () => ({}),
+    createModsMenu: () => ({ isOpen: () => false }),
+    createMenuTag: () => ({ setShown() {}, hit: () => false }),
+    createModBrowser: () => ({ isOpen: () => false }),
+    createTouchControls: () => ({ destroy() {} }),
+    createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+    sampleReadout: () => ({ speed: null }),
+  };
+  await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+
+  const cfg = {};
+  await window.isaacPageHooks.prepareWasm(cfg);
+  assert.equal(bytesForCalls, 1, 'falls back to portable.bytesFor("boot.wasm") after compileStreaming failure');
+  assert.equal(compileCalls, 1, 'compiles buffered bytes via WebAssembly.compile');
+  assert.equal(window.isaacWasmStreamed, false);
+  if (typeof ArrayBuffer.prototype.transfer === 'function') {
+    assert.equal(rawBuf.detached, true, 'detaches fallback ArrayBuffer before WebAssembly.Memory');
+  }
+  assert.ok(window.isaacLog.some((l) => l.includes('piece 0:0: HTTP 503')), 'records underlying stream error in isaacLog');
+  assert.equal(elements.get('error').hidden, true, 'page recovers cleanly without showing error panel');
+});
+
+test('R38 #28/#37: coop_menu.mjs 2D arrow nav, save unlocks, 5s countdown, PLAY NOW launch, 1080p HD, and 0-frame Steam-error elimination', async () => {
+  const { extractCoopCode, sanitizeJoinDraft, buildCoopMenuModel, shouldAutoStartLobby } = await import('../scripts/recomp/web/coop_menu.mjs');
+  const { DEFAULT_UNLOCKED_MASK, buildUnlockMask } = await import('../scripts/recomp/web/coop.mjs');
+
+  assert.equal(extractCoopCode('ab3k9p'), 'AB3K9P');
+  assert.equal(extractCoopCode('AB3-K9P'), 'AB3K9P');
+  assert.equal(extractCoopCode('https://tboi.online/?coop=ab3k9p&foo=1'), 'AB3K9P');
+  assert.equal(extractCoopCode('short'), null);
+  assert.equal(sanitizeJoinDraft('https://tboi.online/?coop=xy2345'), 'XY2345');
+  assert.equal(sanitizeJoinDraft('ab-3!'), 'AB3');
+
+  const idle = buildCoopMenuModel({ snap: { hosting: false, connecting: false, fps: 60, quality: '1080p60', peers: [] }, joinCode: 'AB3K' });
+  assert.equal(idle.mode, 'idle');
+  assert.equal(idle.title, 'MULTIPLAYER');
+  assert.deepEqual(idle.rows.map((r) => r.id), ['host', 'join', 'back']);
+  assert.equal(idle.rows[1].label, 'JOIN: AB3K');
+
+  const hosted = buildCoopMenuModel({
+    snap: {
+      hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60, quality: '1080p60',
+      peers: [{ id: 'p2', slot: 1, name: 'Player 2', state: 'connected', rttMs: 14.2 }],
+    },
+    slots: [
+      { idx: 0, tainted: false, ready: true },
+      { idx: 7, tainted: false, ready: true },
+      { idx: 0, tainted: false, ready: false },
+      { idx: 0, tainted: false, ready: false },
+    ],
+    unlockMask: buildUnlockMask((id) => id === 7),
+    difficulty: 1,
+    countdownSec: 5,
+  });
+  assert.equal(hosted.mode, 'lobby');
+  assert.equal(hosted.codeBanner, 'PARTY  A B 3 K 9 P');
+  assert.equal(hosted.qualityLabel, '1080P 60');
+  assert.equal(hosted.difficulty, 1);
+  assert.equal(hosted.countdownSec, 5);
+  assert.equal(hosted.allReady, true);
+  assert.equal(hosted.cards.length, 4);
+  assert.equal(hosted.cards[0].host, true);
+  assert.equal(hosted.cards[0].character.name, 'ISAAC');
+  assert.equal(hosted.cards[0].unlocked, true);
+  assert.equal(hosted.cards[0].ready, true);
+  assert.equal(hosted.cards[1].occupied, true);
+  assert.equal(hosted.cards[1].character.name, 'AZAZEL');
+  assert.equal(hosted.cards[1].unlocked, true);
+  assert.equal(hosted.cards[1].rttMs, 14);
+  assert.equal(hosted.cards[1].ready, true);
+  assert.equal(hosted.cards[2].occupied, false);
+  assert.equal(hosted.cards[3].occupied, false);
+
+  // Fresh save blocks locked character (Azazel) from being ready or triggering auto-start
+  const lockedLobby = buildCoopMenuModel({
+    snap: {
+      hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60, quality: '1080p60',
+      peers: [{ id: 'p2', slot: 1, name: 'Player 2', state: 'connected', rttMs: 10 }],
+    },
+    slots: [
+      { idx: 0, tainted: false, ready: true },
+      { idx: 7, tainted: false, ready: true },
+      { idx: 0, tainted: false, ready: false },
+      { idx: 0, tainted: false, ready: false },
+    ],
+    unlockMask: DEFAULT_UNLOCKED_MASK,
+  });
+  assert.equal(lockedLobby.cards[1].unlocked, false);
+  assert.equal(lockedLobby.cards[1].ready, false);
+  assert.equal(shouldAutoStartLobby(lockedLobby.cards), false);
+
+  // Solo lobby (0 connected guests) never triggers 5s auto-start countdown
+  const soloLobby = buildCoopMenuModel({
+    snap: { hosting: true, code: 'AB3K9P', inviteUrl: 'https://tboi.online/?coop=AB3K9P', fps: 60, quality: '1080p60', peers: [] },
+    slots: [{ idx: 0, tainted: false, ready: true }, { idx: 0 }, { idx: 0 }, { idx: 0 }],
+    baseHref: 'file:///C:/Users/Cain/Downloads/index.html',
+  });
+  assert.equal(shouldAutoStartLobby(soloLobby.cards), false);
+  assert.equal(soloLobby.shareMode, 'code', 'local file:// lobby switches to COPY CODE mode');
+  assert.equal(soloLobby.shareLabel, 'COPY CODE');
+  assert.equal(soloLobby.shareText, 'AB3K9P');
+
+  const httpLobby = buildCoopMenuModel({
+    snap: { hosting: true, code: 'AB3K9P', inviteUrl: 'https://chiikabu.github.io/boi-portable/?coop=AB3K9P', fps: 60, quality: '1080p60', peers: [] },
+    slots: [{ idx: 0 }, { idx: 0 }, { idx: 0 }, { idx: 0 }],
+    baseHref: 'https://chiikabu.github.io/boi-portable/',
+  });
+  assert.equal(httpLobby.shareMode, 'link', 'https:// lobby keeps COPY LINK mode');
+  assert.equal(httpLobby.shareLabel, 'COPY LINK');
+  assert.equal(httpLobby.shareText, 'https://chiikabu.github.io/boi-portable/?coop=AB3K9P');
+
+  // Structural invariants across play.mjs, play.html, boot_web.mjs
+  const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  assert.ok(play.includes('const ONLINE_SCREEN = 19;'), 'Multiplayer tab binds to ONLINE_SCREEN = 19');
+  assert.ok(play.includes('pendingMenuContains(ONLINE_SCREEN)'), 'play.mjs intercepts pending ONLINE_SCREEN=19 before first OnlineMenu paint');
+  assert.ok(play.includes('syncOnlineMenu();'), 'play.mjs runs syncOnlineMenu synchronously inside hooks.onPresent');
+  assert.ok(play.includes('coopMenu.preload()'), 'play.mjs preloads coopMenu art on gameReady');
+  assert.ok(play.includes('coopHost.setOverlaySource('), 'play.mjs streams live 4P lobby canvas to guests');
+  assert.ok(play.includes('_isaac_coop_queue_spawn') && play.includes('_isaac_coop_slot_active') && play.includes('_isaac_coop_in_run'),
+    'play.mjs wires native real-player auto-spawn exports');
+  assert.ok(play.includes('_isaac_coop_char_unlocked') && play.includes('_isaac_coop_start_run'),
+    'play.mjs wires R38 native character unlock check and direct PLAY NOW run launch');
+  assert.ok(play.includes('createCoopMenu({'), 'play.mjs uses Steam-style coop_menu.mjs');
+  assert.ok(!play.includes('coopTag') && !play.includes('coop-dialog') && !play.includes('coop-badge'),
+    'ZERO ESC pause menu co-op tag, ZERO dark HTML dialog, ZERO floating badge');
+  assert.ok(!html.includes('#coop-dialog') && !html.includes('#coop-badge'), 'play.html has zero dark dialog or floating badge CSS');
+  assert.ok(html.includes('#coop-video') && html.includes('image-rendering: pixelated'), 'play.html styles guest video pixel-crisp');
+  assert.ok(html.includes('#coop-guest-hud.is-idle') && html.includes('#coop-guest-picker'), 'play.html styles auto-hiding top-center guest pill and mid-run picker');
+  assert.ok(play.includes('if (coopHost && typeof coopHost.onPresent === \'function\') coopHost.onPresent();'),
+    'play.mjs wires coopHost.onPresent() synchronously inside hooks.onPresent');
+  assert.ok(boot.includes('if (hasRemote) padIdleFrame = -1;'), 'boot_web.mjs bypasses padIdleFrame when remote guests are attached');
+  assert.ok(boot.includes('done.presented = Math.max(presented, window.isaacFrame | 0);'), 'boot_web.mjs records live presented frame count');
+});
+
+test('R39 #40/#41/#42: 2 GB 128 MiB Wasm cascade, offline mod-blame prevention, and MessageChannel yield cap', async () => {
+  const source = playSourceForVm();
+
+  // 1. Issue #41: 2 GB Android tablet (deviceMemory=2) cascades cleanly all the way down to 128/256 MiB (2048/4096 pages)
+  {
+    const { elements, document } = buildPlayDom();
+    const memAttempts = [];
+    const fakeModule = { tag: 'fire-hd-2gb' };
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+        index: [],
+        progress: () => ({ received: 16, total: 16 }),
+        bytesFor: async () => new Uint8Array(16),
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    function FakeMemory(desc) {
+      memAttempts.push([desc.initial, desc.maximum]);
+      if (desc.maximum > 4096) throw new RangeError('WebAssembly.Memory(): could not allocate memory');
+      this.desc = desc;
+    }
+    function FakeModule() {}
+    FakeModule.imports = () => [{ module: 'env', name: 'memory', kind: 'memory' }];
+    const context = {
+      window, document, location: new URL('https://tboi.online/'),
+      navigator: { deviceMemory: 2, userAgent: 'Mozilla/5.0 (Linux; Android 11; KFTUWI) Chrome/137.0.0.0', onLine: true },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: { Suspender() {}, Suspending() {}, promising: (fn) => fn, Memory: FakeMemory, Module: FakeModule, compile: async () => fakeModule },
+      fetch: async () => { throw new Error('unexpected fetch'); },
+      requestAnimationFrame: () => {}, setInterval: () => {}, __importBoot: async () => {},
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}), createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }), createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+    const cfg = {};
+    await window.isaacPageHooks.prepareWasm(cfg);
+    assert.deepEqual(memAttempts, [[2560, 8192], [2304, 6144], [2048, 5120], [2048, 4096]]);
+    assert.deepEqual({ ...window.isaacWasmMemoryStats }, {
+      initialPages: 2048, maximumPages: 4096, initialMiB: 128, maximumMiB: 256, lowRam: true, lowRamTier: 2, retries: 3,
+    });
+    assert.equal(elements.get('error').hidden, true);
+  }
+
+  // 2. Issue #42: offline boot with enabled mods NEVER sets BOOT_MARK before onModsSeeding and NEVER blames mods
+  {
+    const { elements, document } = buildPlayDom();
+    const store = new Map();
+    const localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    };
+    const fakeModDb = {
+      objectStoreNames: { contains: () => true },
+      close() {},
+      transaction() {
+        return {
+          objectStore() {
+            const req = {};
+            queueMicrotask(() => { req.result = [{ id: 'eid', name: 'EID', enabled: true }]; if (req.onsuccess) req.onsuccess(); });
+            return { getAll: () => req };
+          },
+        };
+      },
+    };
+    const window = {
+      __isaacPortableData: {},
+      isaacPortable: {
+        manifest: { files: [{ path: 'boot.wasm', size: 16 }] },
+        index: [],
+        progress: () => ({ received: 0, total: 16 }),
+        bytesFor: async () => { throw new TypeError('Failed to fetch'); },
+      },
+      addEventListener() {},
+      isaacLog: [],
+    };
+    const context = {
+      window, document, localStorage, location: new URL('https://tboi.online/'),
+      navigator: { deviceMemory: 8, userAgent: 'Chrome/137', onLine: false },
+      indexedDB: { databases: async () => [{ name: 'isaac-mods' }] },
+      URL, URLSearchParams, TextEncoder, TextDecoder, console,
+      performance: { now: () => 0 },
+      WebAssembly: { Suspending() {}, promising: (fn) => fn, Memory: function () {}, Module: { imports: () => [] }, compile: async () => ({}) },
+      fetch: async () => { throw new TypeError('Failed to fetch'); },
+      requestAnimationFrame: () => {}, setInterval: () => {}, __importBoot: async () => {},
+      MODS_DB: 'isaac-mods',
+      openModDb: async () => fakeModDb,
+      listMods: async () => [{ id: 'eid', name: 'EID', enabled: true }],
+      createEditFileMenu: () => ({ isOpen: () => false, setFps() {}, setScreen() {} }),
+      createPaperMenu: () => ({}), createModsMenu: () => ({ isOpen: () => false }),
+      createMenuTag: () => ({ setShown() {}, hit: () => false }), createModBrowser: () => ({ isOpen: () => false }),
+      createTouchControls: () => ({ destroy() {} }),
+      createPackStore: () => ({}), createPackDownloader: () => ({}), createModUpdater: () => ({ start() {} }),
+      sampleReadout: () => ({ speed: null }),
+    };
+    await new Script(`(async () => {\n${source}\n})()`).runInNewContext(context);
+    assert.equal(localStorage.getItem('isaac-boot-with-mods'), null, 'BOOT_MARK is NOT set before mods actually seed');
+
+    // Offline Wasm load failure shows clean offline message and never offers "Reload without mods"
+    await assert.rejects(() => window.isaacPageHooks.prepareWasm({}), /Failed to fetch/);
+    assert.equal(elements.get('error').hidden, false);
+    assert.equal(elements.get('error-title').textContent, 'You appear to be offline');
+    assert.equal(elements.get('nomods-btn').hidden, true, 'offline failure never shows Reload without mods');
+    assert.equal(localStorage.getItem('isaac-boot-with-mods'), null, 'offline failure leaves BOOT_MARK cleared');
+
+    // Once Wasm succeeds and boot_web enters seed mods, hooks.onModsSeeding arms BOOT_MARK
+    await window.isaacPageHooks.onModsSeeding();
+    assert.ok(localStorage.getItem('isaac-boot-with-mods'), 'hooks.onModsSeeding arms BOOT_MARK right before mod seeding');
+  }
+
+  // 3. Issue #40/#41/#42 structural & yield-pacing contracts in boot_web.mjs and play.mjs
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
+  assert.ok(boot.includes("cfg.ENV.ISAAC_LOW_RAM = '2';"), 'boot_web.mjs sets ISAAC_LOW_RAM=2 on <=2 GB devices');
+  assert.ok(boot.includes('hooks.onModsSeeding'), 'boot_web.mjs invokes hooks.onModsSeeding right before seedMods');
+  assert.ok(boot.includes('[mods] offline: skipped uncached mod file ${src}'), 'boot_web.mjs skips uncached offline packed mod files without fatal lazy pread FAILED');
+  assert.ok(boot.includes('M.isaacYieldMcRun = 0;') && boot.includes('work < 15 || lowRamYield || mcRun >= 1'),
+    'boot_web.mjs caps consecutive MessageChannel yields at 1 and yields to rAF on low-RAM');
+  assert.ok(play.includes('ambTier < 2') && play.includes('ambTier === 1 ? 24 : 8'),
+    'play.mjs disables #ambient on <=2 GB and throttles 4 GB mobile #ambient to every 24th present');
+});
+
+test('R40 #47: boot_web.mjs serves unpacked mod assets via JS-backed lazy ranged pread (zero Wasm malloc)', () => {
+  const boot = readFileSync(join(root, 'scripts', 'recomp', 'web', 'boot_web.mjs'), 'utf8');
+  assert.ok(boot.includes('const modLazyFiles = new Map();'), 'modLazyFiles map exists');
+  assert.ok(boot.includes('cfg.isaacLazyRanged = (src) => modLazyFiles.has(src) || !!(packedMods && packedMods.owns(src));'),
+    'isaacLazyRanged covers both unpacked lazy mod files and packed mods');
+  assert.ok(boot.includes('const lazyMod = modLazyFiles.get(src);'), 'isaacLazyPread serves modLazyFiles synchronously');
+  assert.ok(boot.includes('if (isRgonPeek || bytes.length < 4096)') && boot.includes('ok = seedLazyMod(path, bytes);'),
+    'large/non-rgon mod files seed lazily outside Wasm linear memory with OOM fallback');
+});
+
+test('R41 #50: boot_web.mjs F5-F12 + nav keys, direct mousedown coords, isaacInjectMouse LMB/RMB, and bundling', () => {
+  const page = liveInputPage();
+
+  // 1. F5-F12 and Insert/Delete/Home/End/PageUp/PageDown map cleanly on physical & injected paths
+  const expectedKeys = [
+    ['F5', 'f5', 0x74, 0x3F],
+    ['F6', 'f6', 0x75, 0x40],
+    ['F7', 'f7', 0x76, 0x41],
+    ['F8', 'f8', 0x77, 0x42],
+    ['F9', 'f9', 0x78, 0x43],
+    ['F10', 'f10', 0x79, 0x44],
+    ['F11', 'f11', 0x7A, 0x57],
+    ['F12', 'f12', 0x7B, 0x58],
+    ['Insert', 'insert', 0x2D, 0x152],
+    ['Delete', 'delete', 0x2E, 0x153],
+    ['Home', 'home', 0x24, 0x147],
+    ['End', 'end', 0x23, 0x14F],
+    ['PageUp', 'pageup', 0x21, 0x149],
+    ['PageDown', 'pagedown', 0x22, 0x151],
+  ];
+  for (const [code, name, vk, sc] of expectedKeys) {
+    page.key(code, true);
+    page.key(code, false);
+    assert.deepEqual(page.drain(), [[1, vk, sc, 1], [1, vk, sc, 0]], `physical ${code}`);
+    page.inject(name, true, 'touch-kbd');
+    page.inject(name, false, 'touch-kbd');
+    assert.deepEqual(page.drain(), [[1, vk, sc, 1], [1, vk, sc, 0]], `injected ${name}`);
+  }
+
+  // 2. Direct mousedown/mouseup emits [2, x, y, 0] immediately before [3, btn, down, 0] (no stale coords)
+  // liveInputPage rect is { left: 10, top: 20, width: 960, height: 540 }
+  page.canvas.dispatch('mousedown', { clientX: 490, clientY: 290, button: 0, preventDefault() {} });
+  page.canvas.dispatch('mouseup', { clientX: 490, clientY: 290, button: 0, preventDefault() {} });
+  assert.deepEqual(page.drain(), [
+    [2, 480, 270, 0],
+    [3, 0, 1, 0],
+    [2, 480, 270, 0],
+    [3, 0, 0, 0],
+  ], 'direct canvas mousedown/mouseup emits coords before button edge');
+
+  page.canvas.dispatch('mousedown', { clientX: 250, clientY: 155, button: 2, preventDefault() {} });
+  page.canvas.dispatch('mouseup', { clientX: 250, clientY: 155, button: 2, preventDefault() {} });
+  assert.deepEqual(page.drain(), [
+    [2, 240, 135, 0],
+    [3, 1, 1, 0],
+    [2, 240, 135, 0],
+    [3, 1, 0, 0],
+  ], 'direct canvas right-click maps button 2 -> native RMB 1 with coords first');
+
+  // 3. window.isaacInjectMouse maps 480x270 -> 960x540, emits [2, cx, cy, 0] before [3, btn, down, 0], supports LMB 0 and RMB 2
+  assert.equal(typeof page.window.isaacInjectMouse, 'function');
+  page.window.isaacInjectMouse(240, 135, 0, true);
+  page.window.isaacInjectMouse(240, 135, 0, false);
+  assert.deepEqual(page.drain(), [
+    [2, 480, 270, 0],
+    [3, 0, 1, 0],
+    [2, 480, 270, 0],
+    [3, 0, 0, 0],
+  ], 'isaacInjectMouse LMB emits scaled coords before click');
+
+  page.window.isaacInjectMouse(120, 67.5, 2, true);
+  page.window.isaacInjectMouse(120, 67.5, 2, false);
+  assert.deepEqual(page.drain(), [
+    [2, 240, 135, 0],
+    [3, 1, 1, 0],
+    [2, 240, 135, 0],
+    [3, 1, 0, 0],
+  ], 'isaacInjectMouse RMB (btn=2) emits scaled coords before native RMB (1)');
+
+  // Move-only (no button) and clamping
+  page.window.isaacInjectMouse(-20, 500);
+  assert.deepEqual(page.drain(), [[2, 0, 540, 0]], 'move-only clamps to canvas bounds');
+
+  // 4. Bundling & play wiring invariants
+  const portable = readFileSync(join(root, 'scripts', 'recomp', 'assets', 'portable.py'), 'utf8');
+  const ship = readFileSync(join(root, 'scripts', 'recomp', 'assets', 'ship.py'), 'utf8');
+  const play = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.mjs'), 'utf8');
+  const html = readFileSync(join(root, 'scripts', 'recomp', 'web', 'play.html'), 'utf8');
+  assert.ok(portable.includes('"touch_keyboard.mjs", "touch_controls.mjs"'), 'portable.py MODULES includes touch_keyboard.mjs');
+  assert.ok(portable.includes("'touch_keyboard.mjs', 'touch_controls.mjs'"), 'portable.py MODULE_LOADER_JS orders touch_keyboard.mjs before touch_controls.mjs');
+  assert.ok(ship.includes('"touch_keyboard.mjs", "touch_controls.mjs"'), 'ship.py PAGE_FILES includes touch_keyboard.mjs');
+  assert.ok(play.includes('const consoleUsable = true;') && play.includes('window.isaacTouchKeyboard = {'), 'play.mjs enables console on touch and exposes isaacTouchKeyboard');
+  assert.ok(html.includes('.touch-kbd-drawer') && html.includes('.touch-kbd-toggle'), 'play.html styles touch keyboard drawer and HUD toggle');
 });

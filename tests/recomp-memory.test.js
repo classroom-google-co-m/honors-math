@@ -29,20 +29,24 @@ test('the guest address space: heap, stack, TEB, shims, guard, host base are ord
   const shim = def(h, 'ISAAC_SHIM_BASE'), limit = def(h, 'ISAAC_GUEST_LIMIT_VA');
   const guard = def(h, 'ISAAC_GUARD_VA'), guardSize = def(h, 'ISAAC_GUARD_SIZE');
   const hostBase = def(h, 'ISAAC_HOST_BASE_VA');
-  assert.equal(heapSize, 0x18000000, 'the guest heap is 384 MiB');
-  // Round 66 took the arena to 512 MiB and round 69 to 384. It is committed the moment the
-  // wasm memory is, so its size is
-  // paid in resident bytes on every machine. The engine's own high-water report
-  // (host_shims_heap.c, printed at exit) peaks at 250 MiB -- the sound catalogue is
-  // nearly all of it and it is preloaded at boot, so a 6,000-frame explored run
-  // peaks no higher than a 900-frame one. What is left is deliberate headroom.
-  assert.ok(heapSize >= 314 * 1048576, 'the arena keeps headroom over the measured 250 MiB high-water mark');
-  assert.ok(heapSize <= 500 * 1048576, 'the headroom is deliberate, not a forgotten ceiling');
+  assert.equal(heapSize, 0x06000000, 'the guest heap is 96 MiB (Release 39, post-Round-127)');
+  // Round 127 detached all 1,538 unplayed sound buffers (-261.8 MiB), dropping
+  // vanilla's guest heap high-water mark to 88.4 MiB. Release 39 compacts the
+  // fixed guest arena to 96 MiB so ISAAC_HOST_BASE_VA drops to 112 MiB
+  // (0x07000000) and -sINITIAL_MEMORY halves to 128 MiB for 2 GB tablets.
+  // Heavy runs and mods overflow smoothly via g_isaac_ovf[64] in host_shims_heap.c.
+  assert.ok(heapSize >= 96 * 1048576, 'the arena keeps headroom over vanilla 88.4 MiB boot peak');
+  assert.ok(heapSize <= 192 * 1048576, 'the headroom is deliberate, not a forgotten ceiling');
+  assert.equal(hostBase, 0x07000000, 'the host base is compacted to 112 MiB (0x07000000)');
   assert.ok(heapVa + heapSize <= stackTop - def(h, 'ISAAC_STACK_SIZE'), 'the heap ends below the guest stack');
   assert.ok(stackTop <= teb && teb < def(h, 'ISAAC_MODULE_BASE') && def(h, 'ISAAC_HANDLE_BASE') < shim,
     'stack, TEB, module tokens, handles, shims in that order');
+  assert.ok(def(h, 'ISAAC_MODULE_BASE') + 40 * def(h, 'ISAAC_MODULE_STRIDE') <= def(h, 'ISAAC_HANDLE_BASE'),
+    '40 module slots fit below the handle range');
   assert.ok(shim < limit && limit === guard && guard + guardSize === hostBase,
     'the guard abuts the host base with no gap');
+  const ovfMax = h.match(/#define ISAAC_OVF_MAX\s+(\d+)u/);
+  assert.ok(ovfMax && Number(ovfMax[1]) >= 64, 'overflow table holds >= 64 segments (1 GiB at 16 MiB/segment)');
 });
 
 test('a reserve-only VirtualAlloc above the cap fails instead of eating the arena', () => {
@@ -67,11 +71,13 @@ test('host-written guest scratch is addressed relative to the TEB, never by a ra
   // is inside the guest arena, and the first browser boot after the move
   // died on a fake vtable the allocator had handed out (round 24f).
   const src = join(root, 'scripts', 'recomp', 'host', 'src');
-  for (const f of readdirSync(src).filter((n) => n.endsWith('.c'))) {
-    const code = readFileSync(join(src, f), 'utf8').split('\n')
-      .filter((l) => !/^\s*(\*|\/\/|\/\*)/.test(l));   // comments may still quote the old numbers
-    for (const l of code) {
-      assert.ok(!/0x0e0[0-9a-fA-F]{5}u/.test(l), `${f}: raw old-TEB-region address in code: ${l.trim()}`);
+  for (const dir of [src, lift]) {
+    for (const f of readdirSync(dir).filter((n) => n.endsWith('.c'))) {
+      const code = readFileSync(join(dir, f), 'utf8').split('\n')
+        .filter((l) => !/^\s*(\*|\/\/|\/\*)/.test(l));   // comments may still quote the old numbers
+      for (const l of code) {
+        assert.ok(!/0x0e0[0-9a-fA-F]{5}u/.test(l), `${f}: raw old-TEB-region address in code: ${l.trim()}`);
+      }
     }
   }
   const steam = readFileSync(join(src, 'host_shims_steam.c'), 'utf8');
@@ -89,7 +95,25 @@ test('the host base is the same number in every place it is spelled', () => {
     const gb = src.match(/-sGLOBAL_BASE=(\d+)/);
     assert.ok(gb && Number(gb[1]) === hostBase, `${f}: -sGLOBAL_BASE equals the host base`);
     const im = src.match(/-sINITIAL_MEMORY=(\d+)/);
-    assert.ok(im && Number(im[1]) > hostBase + 32 * 1048576, `${f}: INITIAL_MEMORY clears the host base with room for the host`);
-    assert.ok(/-sMAXIMUM_MEMORY=4294967296/.test(src), `${f}: growth may pass 2 GiB`);
+    assert.ok(im && Number(im[1]) >= hostBase + 16 * 1048576, `${f}: INITIAL_MEMORY clears the host base with room for host statics/stack/heap`);
+    assert.ok(/-sMAXIMUM_MEMORY=2147418112/.test(src), `${f}: MAXIMUM_MEMORY is clamped to 32,767 pages (2 GiB - 64 KiB, 32-bit V8 limit)`);
   }
+  const bootPy = readFileSync(join(lift, 'build_boot.py'), 'utf8');
+  assert.ok(bootPy.includes('-sIMPORTED_MEMORY=1'), 'build_boot.py web links with imported memory for adaptive device sizing');
+  assert.ok(bootPy.includes('wasmMemory'), 'build_boot.py web exposes Module.wasmMemory in INCOMING_MODULE_JS_API');
+});
+
+test('Release 35/39 host memory optimizations: dynamic FS tables, 16/8 MiB overflow, and ISAAC_LOW_RAM=1/2 caps', () => {
+  const fs = readFileSync(join(root, 'scripts', 'recomp', 'host', 'src', 'host_shims_fs.c'), 'utf8');
+  assert.ok(!/static\s+fs_entry\s+g_fs\[/.test(fs), 'g_fs is dynamically grown, not a 11.5 MiB static .bss array');
+  assert.ok(!/static\s+uint32_t\s+g_fs_hash\[/.test(fs), 'g_fs_hash is dynamically grown, not a 1 MiB static .bss array');
+  assert.ok(fs.includes('FS_SLOTS_INIT') && fs.includes('FS_SLOTS_MAX'), 'dynamic FS slot bounds are defined');
+  assert.ok(fs.includes('FS_WIN_SLOTS_LOW_RAM') && fs.includes('FS_WIN_SLOTS_ULTRA_LOW_RAM') && fs.includes('ISAAC_LOW_RAM'), 'FS_WIN_SLOTS adapts under ISAAC_LOW_RAM=1 and 2');
+
+  const img = readFileSync(join(root, 'scripts', 'recomp', 'host', 'src', 'host_img_keep.c'), 'utf8');
+  assert.ok(img.includes('IMG_KEEP_LOW_RAM_MB') && img.includes('IMG_KEEP_ULTRA_LOW_RAM_MB') && img.includes('ISAAC_LOW_RAM'), 'host_img_keep adapts budget under ISAAC_LOW_RAM=1 and 2');
+
+  const heap = readFileSync(join(root, 'scripts', 'recomp', 'host', 'src', 'host_shims_heap.c'), 'utf8');
+  assert.ok(/#define\s+OVF_SEG_BYTES\s+\(16u\s*<<\s*20\)/.test(heap), 'overflow segments use 16 MiB default increments');
+  assert.ok(/#define\s+OVF_SEG_BYTES_LOW_RAM2\s+\(8u\s*<<\s*20\)/.test(heap), 'overflow segments use 8 MiB under ISAAC_LOW_RAM=2');
 });

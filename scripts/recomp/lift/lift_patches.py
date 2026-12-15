@@ -124,6 +124,25 @@ BLOCK_PATCHES: list[tuple[str, str, str]] = [
   ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
   MEMW32(ESP, ((uint32_t)0x9312f6u));
 """),
+    # Release 33: main()'s Win32 software frame limiter + 0x00931438 busy-spin
+    # loop. In interactive browser mode (ISAAC_YIELD=1), isaac_yield_js already
+    # locks presentation cleanly to 60 Hz VSync (including >66 Hz displays);
+    # running Sleep(setTimeout) + busy-spin after rAF causes +-6 ms sawtooth
+    # judder on VSync=0 / high-refresh displays and burns ~5.6% CPU spinning on
+    # performance.now(). Node / ISAAC_YIELD=0 returns 0 (untouched).
+    ("0x0093134d",
+     "  RECOMP_VA(0x93134du);\nL_0093134d: ;\n",
+     """  RECOMP_VA(0x93134du);
+L_0093134d: ;
+  /* LIFT-PATCH 0x0093134d (Release 33): skip Win32 Sleep + busy-spin limiter
+     when interactive web VSync pacing owns the 60 Hz cadence. */
+  {
+    extern int isaac_web_frame_limiter_skip(void);
+    if (isaac_web_frame_limiter_skip()) {
+      goto L_00931231;
+    }
+  }
+"""),
     # The lifter keeps this CMP's flags only in locals and omits them from
     # the return spill. Materialize the real flags on this one no-change
     # exit so mode 2 compares CPU state, not stale entry flags.
@@ -176,6 +195,26 @@ L_00aa27b0: ;
     ("0x00aa27f6",
      "  RECOMP_VA(0xaa27f6u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffff4u));\n",
      "L_00aa27f6: ;\n  /* LIFT-PATCH 0x00aa27f6: pair-loop join, before the original register reloads. */\n  RECOMP_VA(0xaa27f6u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffff4u));\n"),
+    # Release 30 Wave 2: RoomDescriptor constructor 448-iteration init loop (0x006ef660..0x006ef69a).
+    ("0x006ef660",
+     "  RECOMP_VA(0x6ef660u);\nL_006ef660: ;\n",
+     """  RECOMP_VA(0x6ef660u);
+  /* LIFT-PATCH 0x006ef660: RoomDescriptor 32-byte array init loop in C (host_fastpath.c). */
+  {
+    extern int isaac_fast_roomdesc_init(uint32_t, uint32_t);
+    if (isaac_fastpath_mode() == 1 && isaac_fast_roomdesc_init(EAX, ECX)) {
+      EAX = (uint32_t)(EAX + ECX * 0x20u);
+      ECX = 0u;
+      CF = OF = SF = 0u;
+      ZF = PF = 1u;
+      goto L_006ef69c;
+    }
+  }
+L_006ef660: ;
+"""),
+    ("0x006ef69c",
+     "  RECOMP_VA(0x6ef69cu);\n  u3300_4 = (uint32_t)(EDI + ((uint32_t)0x6cu));\n",
+     "L_006ef69c: ;\n  /* LIFT-PATCH 0x006ef69c: RoomDescriptor init-loop exit landing pad. */\n  RECOMP_VA(0x6ef69cu);\n  u3300_4 = (uint32_t)(EDI + ((uint32_t)0x6cu));\n"),
     # Read the post-allocation layout once the original offsets are selected.
     # The guard precedes the label: rejected backedges must not retry it.
     ("0x00a678d1",
@@ -482,6 +521,277 @@ L_00a2b5c8: ;
      already hold its shared record; nothing after this is for a fill. */
   { extern uint32_t isaac_snd_fill_target(void);
     if (isaac_snd_fill_target()) goto L_00a7b81c; }
+"""),
+    # Issue #31: GameState::Load (0x009cc1a0) ignores the bool return of
+    # ItemPool::LoadState (0x009ce720) at 0x009cda14. When a mod that added
+    # custom collectibles or trinkets is later disabled, ItemPool::LoadState
+    # returns false early leaving the file cursor mid-stream inside ItemPool's
+    # 0x01 availability bytes; GameState::Load kept reading from the wrong
+    # offset (0x01010101 -> 33.7M freads to EOF), then ReadVectorU32
+    # (0x009d8580) passed an uninitialized stack pointer (0x19feabd8) to
+    # std::vector::resize -> operator new(1.62 GiB) -> NULL ->
+    # _invalid_parameter_noinfo_noreturn, permanently hard-locking the save.
+    # Propagate the false returns of ItemPool::LoadState, RoomSaveState::Load,
+    # and RerunState::Load's PlayerSaveState::Load, and validate vector counts
+    # + 4-byte read results so corrupt/modded run saves cleanly fail load
+    # (preserving persistentgamedata*.dat).
+    ("0x009cda19",
+     "L_009cda19: ;\n  RECOMP_VA(0x9cda19u);\n  uba00_4 = MEMR32(ESI);\n",
+     """L_009cda19: ;
+  RECOMP_VA(0x9cda19u);
+  /* LIFT-PATCH 0x009cda19 (issue #31): ItemPool::LoadState (0x009ce720)
+     returns false on collectible/trinket count mismatch (disabled content mod).
+     Propagate failure cleanly instead of reading from a misaligned stream. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009cda19u, "ItemPool::LoadState");
+    goto L_009cc342;
+  }
+  uba00_4 = MEMR32(ESI);
+"""),
+    ("0x009ce344",
+     "L_009ce344: ;\n  RECOMP_VA(0x9ce344u);\n  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff97bu));\n",
+     """L_009ce344: ;
+  RECOMP_VA(0x9ce344u);
+  /* LIFT-PATCH 0x009ce344 (issue #31): propagate RoomSaveState::Load failure. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009ce344u, "RoomSaveState::Load");
+    goto L_009cc342;
+  }
+  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff97bu));
+"""),
+    ("0x009ce3d3",
+     "L_009ce3d3: ;\n  RECOMP_VA(0x9ce3d3u);\n  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff97bu));\n",
+     """L_009ce3d3: ;
+  RECOMP_VA(0x9ce3d3u);
+  /* LIFT-PATCH 0x009ce3d3 (issue #31): propagate RoomSaveState::Load failure. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009ce3d3u, "RoomSaveState::Load");
+    goto L_009cc342;
+  }
+  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff97bu));
+"""),
+    ("0x009cdd58",
+     "L_009cdd58: ;\n  RECOMP_VA(0x9cdd58u);\n  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff980u));\n",
+     """L_009cdd58: ;
+  RECOMP_VA(0x9cdd58u);
+  /* LIFT-PATCH 0x009cdd58 (issue #31): guard GameState::Load vector<pair> count
+     against EOF or corrupt/misaligned counts before 0x009d88a0 resize + loop. */
+  if (!isaac_gamestate_count_ok(0x009cdd58u, EAX, MEMR32((uint32_t)(EBP + ((uint32_t)0xfffff980u))), 8u)) {
+    goto L_009cc342;
+  }
+  u3400_4 = (uint32_t)(EBP + ((uint32_t)0xfffff980u));
+"""),
+    ("0x009ce781",
+     "L_009ce781: ;\n  RECOMP_VA(0x9ce781u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffe8u));\n",
+     """L_009ce781: ;
+  RECOMP_VA(0x9ce781u);
+  /* LIFT-PATCH 0x009ce781 (issue #31): guard ItemPool::LoadState pool-weights
+     vector count against EOF (uninitialized [ebp-0x18]) or corrupt count. */
+  if (!isaac_gamestate_count_ok(0x009ce781u, EAX, MEMR32((uint32_t)(EBP + ((uint32_t)0xffffffe8u))), 4u)) {
+    goto L_009cec69;
+  }
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffe8u));
+"""),
+    ("0x009d8096",
+     "  RECOMP_VA(0x9d8096u);\n  CF = ((uint8_t)0x0u);\n",
+     """L_009d8096: ;
+  /* LIFT-PATCH 0x009d8096 (issue #31): clean false-return target for RerunState::Load. */
+  RECOMP_VA(0x9d8096u);
+  CF = ((uint8_t)0x0u);
+"""),
+    ("0x009d8070",
+     "L_009d8070: ;\n  RECOMP_VA(0x9d8070u);\n  goto L_009d810d;\n",
+     """L_009d8070: ;
+  RECOMP_VA(0x9d8070u);
+  /* LIFT-PATCH 0x009d8070 (issue #31): propagate PlayerSaveState::Load failure in RerunState::Load. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009d8070u, "PlayerSaveState::Load");
+    goto L_009d8096;
+  }
+  goto L_009d810d;
+"""),
+    ("0x009d80f8",
+     "L_009d80f8: ;\n  RECOMP_VA(0x9d80f8u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffc8u));\n",
+     """L_009d80f8: ;
+  RECOMP_VA(0x9d80f8u);
+  /* LIFT-PATCH 0x009d80f8 (issue #31): propagate PlayerSaveState::Load failure in RerunState::Load. */
+  if ((EAX & 0xffu) == 0u) {
+    isaac_gamestate_load_reject(0x009d80f8u, "PlayerSaveState::Load");
+    goto L_009d8096;
+  }
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffc8u));
+"""),
+    ("0x009d859c",
+     "L_009d859c: ;\n  RECOMP_VA(0x9d859cu);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffffcu));\n",
+     """L_009d859c: ;
+  RECOMP_VA(0x9d859cu);
+  /* LIFT-PATCH 0x009d859c (issue #31): ReadVectorU32 leaves [ebp-4] uninitialized
+     on EOF (holding a stale guest stack pointer such as 0x19feabd8) and never
+     checks count before std::vector<u32>::resize. Clamp bogus/EOF counts to 0 so
+     resize succeeds cleanly and the final checksum/EOF check rejects the save. */
+  if (!isaac_gamestate_count_ok(0x009d859cu, EAX, MEMR32((uint32_t)(EBP + ((uint32_t)0xfffffffcu))), 4u)) {
+    MEMW32((uint32_t)(EBP + ((uint32_t)0xfffffffcu)), 0u);
+  }
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffffcu));
+"""),
+    # ---- Release 30 Wave 3 block patches ------------------------------------
+    # Vertex packer pixel-snap (0x00a6758a..0x00a676f3 inside 0x00a671b0):
+    # replaces 4-8 indirect roundf calls + x87 fdiv/fstp with native C roundf.
+    ("0x00a6758a",
+     "  RECOMP_VA(0xa6758au);\nL_00a6758a: ;\n  u5280_4 = MEMR32(ESI);\n",
+     """  RECOMP_VA(0xa6758au);
+L_00a6758a: ;
+  /* LIFT-PATCH 0x00a6758a (R30 Wave 3): native C quad pixel-snap (host_fastpath.c). */
+  if (isaac_fastpath_mode() == 1) {
+    extern void isaac_fast_entity_quad_snap(uint32_t, uint32_t, uint32_t);
+    isaac_fast_entity_quad_snap(ESI, MEMR32((uint32_t)(EBP - 0x14u)), MEMR32((uint32_t)(EBP - 0x18u)));
+    goto L_00a676f3;
+  }
+  u5280_4 = MEMR32(ESI);
+"""),
+    # EntityList::Add render-Z sorted insertion scan (0x004185a6..0x004185d4):
+    # hoists new_ent->GetRenderZ() out of the O(N) loop and calls C directly.
+    ("0x004185a6",
+     "  RECOMP_VA(0x4185a6u);\n  u3300_4 = (uint32_t)(ESI + ((uint32_t)0x5cu));\n",
+     """  RECOMP_VA(0x4185a6u);
+  /* LIFT-PATCH 0x004185a6 (R30 Wave 3): C render-Z insertion scan (host_fastpath.c). */
+  if (isaac_fastpath_mode() == 1) {
+    extern int isaac_fast_entitylist_find_z_slot(uint32_t, uint32_t, uint32_t *);
+    uint32_t zslot_ = 0u;
+    if (isaac_fast_entitylist_find_z_slot(ESI, EBX, &zslot_)) {
+      EDI = zslot_;
+      MEMW32((uint32_t)(EBP + 8u), zslot_);
+      goto L_004185d4;
+    }
+  }
+  u3300_4 = (uint32_t)(ESI + ((uint32_t)0x5cu));
+"""),
+    # EntityList::QueryRadius (0x0041a790) & QueryType (0x0041af60) dead debug
+    # profiler timer (accumulates into 0x00c79c48, only printed in ~EntityList).
+    ("0x0041a855",
+     "  RECOMP_VA(0x41a855u);\n  CF = ((uint8_t)0x0u);\n",
+     """L_0041a855: ;
+  /* LIFT-PATCH 0x0041a855 (R30 Wave 3): landing pad after QueryRadius start timer. */
+  RECOMP_VA(0x41a855u);
+  CF = ((uint8_t)0x0u);
+"""),
+    ("0x0041a7ce",
+     "  RECOMP_VA(0x41a7ceu);\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x41a7d3u));\n",
+     """  RECOMP_VA(0x41a7ceu);
+  /* LIFT-PATCH 0x0041a7ce (R30 Wave 3): skip QueryRadius start debug timer (0xc79c48). */
+  if (isaac_fastpath_mode() == 1) {
+    uint32_t r_ = MEMR32((uint32_t)(EBP - 0x14u));
+    EBX = MEMR32((uint32_t)(EBP - 0x28u));
+    ESI = MEMR32((uint32_t)(EBP + 0xcu));
+    MEMW32((uint32_t)(EBP - 0x2cu), r_);
+    MEMW32((uint32_t)(EBP - 0x28u), r_);
+    MEMW32((uint32_t)(EBX + 0x7cu), 0u);
+    EDI = (uint32_t)(EBX + 0x70u);
+    EAX = MEMR32((uint32_t)(EBP + 0x10u));
+    goto L_0041a855;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x41a7d3u));
+"""),
+    ("0x0041ab37",
+     "  RECOMP_VA(0x41ab37u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffff4u));\n",
+     """L_0041ab37: ;
+  /* LIFT-PATCH 0x0041ab37 (R30 Wave 3): landing pad after QueryRadius end timer. */
+  RECOMP_VA(0x41ab37u);
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xfffffff4u));
+"""),
+    ("0x0041aabe",
+     "  RECOMP_VA(0x41aabeu);\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x41aac3u));\n",
+     """  RECOMP_VA(0x41aabeu);
+  /* LIFT-PATCH 0x0041aabe (R30 Wave 3): skip QueryRadius end debug timer (0xc79c48). */
+  if (isaac_fastpath_mode() == 1) {
+    EAX = MEMR32((uint32_t)(EBP + 8u));
+    goto L_0041ab37;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x41aac3u));
+"""),
+    ("0x0041b142",
+     "  RECOMP_VA(0x41b142u);\n  if (ZF) {\n",
+     """L_0041b142: ;
+  /* LIFT-PATCH 0x0041b142 (R30 Wave 3): landing pad after QueryType start timer. */
+  RECOMP_VA(0x41b142u);
+  if (ZF) {
+"""),
+    ("0x0041b0b9",
+     "  RECOMP_VA(0x41b0b9u);\nL_0041b0b9: ;\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x41b0beu));\n",
+     """  RECOMP_VA(0x41b0b9u);
+L_0041b0b9: ;
+  /* LIFT-PATCH 0x0041b0b9 (R30 Wave 3): skip QueryType start debug timer (0xc79c48). */
+  if (isaac_fastpath_mode() == 1) {
+    EDX = MEMR32((uint32_t)(EBP + 0x10u));
+    MEMW32((uint32_t)(EBP - 0x40u), EDX);
+    EBX = MEMR32((uint32_t)(EBP + 0x14u));
+    ECX = MEMR32((uint32_t)(EBP + 0xcu));
+    MEMW32((uint32_t)(EBP - 0x44u), ECX);
+    MEMW32((uint32_t)(EBP - 0x3cu), EBX);
+    ZF = (uint8_t)(MEMR8((uint32_t)(EBP + 0x18u)) == 0u);
+    goto L_0041b142;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x41b0beu));
+"""),
+    ("0x0041b4a3",
+     "  RECOMP_VA(0x41b4a3u);\n  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffd8u));\n",
+     """L_0041b4a3: ;
+  /* LIFT-PATCH 0x0041b4a3 (R30 Wave 3): landing pad after QueryType end timer. */
+  RECOMP_VA(0x41b4a3u);
+  u3300_4 = (uint32_t)(EBP + ((uint32_t)0xffffffd8u));
+"""),
+    ("0x0041b418",
+     "  RECOMP_VA(0x41b418u);\nL_0041b418: ;\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x41b41du));\n",
+     """  RECOMP_VA(0x41b418u);
+L_0041b418: ;
+  /* LIFT-PATCH 0x0041b418 (R30 Wave 3): skip QueryType end debug timer (0xc79c48). */
+  if (isaac_fastpath_mode() == 1) {
+    ESI = MEMR32((uint32_t)(EBP + 8u));
+    MEMW8(ESI, 1u);
+    MEMW32((uint32_t)(ESI + 8u), MEMR32((uint32_t)(EBP - 0x20u)));
+    EAX = MEMR32((uint32_t)(EBP + 0xcu));
+    MEMW32((uint32_t)(ESI + 0xcu), EAX);
+    ECX = MEMR32((uint32_t)(EBP - 0x24u));
+    goto L_0041b4a3;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x41b41du));
+"""),
+    # ---- Release 31 block patches -------------------------------------------
+    # Resource lookup (0x0040db90) dead debug profiler timer (accumulates into
+    # 0x00c79c40..0x00c79c44, only read by destructor 0x006f4170 on exit).
+    ("0x0040dc97",
+     "  RECOMP_VA(0x40dc97u);\n  ECX = MEMR32(0xc798bcu);\n",
+     """L_0040dc97: ;
+  /* LIFT-PATCH 0x0040dc97 (R31): landing pad after 0x0040db90 start debug timer. */
+  RECOMP_VA(0x40dc97u);
+  ECX = MEMR32(0xc798bcu);
+"""),
+    ("0x0040dbed",
+     "  RECOMP_VA(0x40dbedu);\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x40dbf2u));\n",
+     """  RECOMP_VA(0x40dbedu);
+  /* LIFT-PATCH 0x0040dbed (R31): skip 0x0040db90 start debug timer (0xc79c40). */
+  if (isaac_fastpath_mode() == 1) {
+    EDI = MEMR32(0xc798b8u);
+    MEMW32((uint32_t)(EBP + ((uint32_t)0xfffffedcu)), 0u);
+    goto L_0040dc97;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x40dbf2u));
+"""),
+    ("0x0040e036",
+     "  RECOMP_VA(0x40e036u);\nL_0040e036: ;\n  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));\n  MEMW32(ESP, ((uint32_t)0x40e03bu));\n",
+     """  RECOMP_VA(0x40e036u);
+L_0040e036: ;
+  /* LIFT-PATCH 0x0040e036 (R31): skip 0x0040db90 end debug timer (0xc79c40). */
+  if (isaac_fastpath_mode() == 1) {
+    goto L_0040e0e2;
+  }
+  ESP = (uint32_t)(ESP - ((uint32_t)0x4u));
+  MEMW32(ESP, ((uint32_t)0x40e03bu));
 """),
 ]
 
@@ -1296,6 +1606,782 @@ WRAP_PATCHES: dict[int, str] = {
   s->ESP += 4u;
 }
 """,
+    # std::map<uint32_t, ...>::find (27 insns): ECX = map*, [esp+4] = out_ptr,
+    # [esp+8] = key_ptr, ret 8. Pure read-only RB-tree walk; falls back to
+    # lifted on invalid address or cyclic tree.
+    0x00a12280: """void sub_00a12280(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a12280: host std::map<u32>::find (host_fastpath.c) */
+  RECOMP_VA(0xa12280u);
+  int mode = isaac_fastpath_mode();
+  uint32_t out_ptr = MEMR32(s->ESP + 4u), key_ptr = MEMR32(s->ESP + 8u);
+  uint32_t node = (mode && isaac_fast_guest_range(out_ptr, 4u))
+    ? isaac_fast_rbtree_find_u32(s->ECX, key_ptr) : 0u;
+  if (!node) { isaac_fastpath_count(0xa12280u, 1); sub_00a12280__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    sub_00a12280__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    isaac_fastpath_count(0xa12280u, 2);
+    if (MEMR32(out_ptr) != node || s->EAX != out_ptr || s->ESP != esp0 + 12u)
+      isaac_fastpath_mismatch("rbtree_find_u32", node, MEMR32(out_ptr));
+    return;
+  }
+  MEMW32(out_ptr, node);
+  s->EAX = out_ptr;
+  s->EIP = MEMR32(s->ESP);
+  s->ESP += 12u;
+}
+""",
+    # stb_vorbis codebook_decode_deinterleave_repeat (ch=2): ECX = vorb*,
+    # EDX = Codebook*, [esp+4..20] = (outputs, c_inter_p, p_inter_p, len, total_decode),
+    # plain ret. Runs the fast-Huffman + in-memory refill loop in C and falls
+    # back to lifted on slow codes, segment boundaries, or end-of-buffer clamp.
+    0x00aa2580: """void sub_00aa2580(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa2580: host stb_vorbis codebook decode (host_fastpath.c) */
+  RECOMP_VA(0xaa2580u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0) { isaac_fastpath_count(0xaa2580u, 1); sub_00aa2580__lifted(s); return; }
+  uint32_t outputs = MEMR32(s->ESP + 4u), c_ip = MEMR32(s->ESP + 8u), p_ip = MEMR32(s->ESP + 12u);
+  int32_t len = (int32_t)MEMR32(s->ESP + 16u), rem = (int32_t)MEMR32(s->ESP + 20u);
+  if (mode == 2) {
+    void *before = isaac_fast_aa2580_snap(s->ECX, outputs, c_ip, p_ip, len);
+    int done = before ? isaac_fast_aa2580_decode(s->ECX, s->EDX, outputs, c_ip, p_ip, len, &rem) : 0;
+    void *after = done ? isaac_fast_aa2580_snap(s->ECX, outputs, c_ip, p_ip, len) : NULL;
+    if (before) isaac_fast_aa2580_restore(before);
+    uint32_t esp0 = s->ESP;
+    sub_00aa2580__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (after) {
+      isaac_fastpath_count(0xaa2580u, 2);
+      if (s->EAX != 1u || s->ESP != esp0 + 4u || !isaac_fast_aa2580_equal(after))
+        isaac_fastpath_mismatch("aa2580", s->EAX, 1u);
+      free(after);
+    } else {
+      isaac_fastpath_count(0xaa2580u, 1);
+    }
+    free(before);
+    return;
+  }
+  if (isaac_fast_aa2580_decode(s->ECX, s->EDX, outputs, c_ip, p_ip, len, &rem)) {
+    s->EAX = 1u;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  MEMW32(s->ESP + 20u, (uint32_t)rem);
+  isaac_fastpath_count(0xaa2580u, 1);
+  sub_00aa2580__lifted(s);
+}
+""",
+    # ---- Release 30 Wave 2 fastpaths ----------------------------------------
+    # Entity_Player::HasCollectible(int id, bool ignoreModifiers): thiscall, ret 8.
+    0x007706e0: """void sub_007706e0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x007706e0: host Entity_Player::HasCollectible (host_fastpath.c) */
+  extern int isaac_fast_has_collectible(uint32_t, int32_t, uint32_t);
+  RECOMP_VA(0x7706e0u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0) { isaac_fastpath_count(0x7706e0u, 1); sub_007706e0__lifted(s); return; }
+  int32_t id = (int32_t)MEMR32(s->ESP + 4u);
+  uint32_t ign = MEMR8(s->ESP + 8u);
+  int r = isaac_fast_has_collectible(s->ECX, id, ign);
+  if (r < 0) { isaac_fastpath_count(0x7706e0u, 1); sub_007706e0__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    sub_007706e0__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    isaac_fastpath_count(0x7706e0u, 2);
+    if ((s->EAX & 0xffu) != (uint32_t)r || s->ESP != esp0 + 12u)
+      isaac_fastpath_mismatch("has_collectible", (uint32_t)id, ((s->EAX & 0xffu) << 8) | (uint32_t)r);
+    return;
+  }
+  s->EAX = (s->EAX & ~0xffu) | (uint32_t)r;
+  s->EIP = MEMR32(s->ESP);
+  s->ESP += 12u;
+}
+""",
+    # KAGE allocator helper (0x00a648b0): CL=0 alloc, CL=1 free, CL=2 transfer; plain ret.
+    0x00a648b0: """void sub_00a648b0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a648b0: host KAGE_alloc (host_shims_heap.c) */
+  extern int isaac_fast_kage_alloc(CpuState *);
+  RECOMP_VA(0xa648b0u);
+  if (isaac_fastpath_mode() == 1 && isaac_fast_kage_alloc(s)) return;
+  isaac_fastpath_count(0xa648b0u, 1);
+  sub_00a648b0__lifted(s);
+}
+""",
+    # Render Z float->u32 helper (0x006a8120): XMM0 in, EAX out, plain ret.
+    0x006a8120: """void sub_006a8120(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x006a8120: host render-Z floor+clamp (host_fastpath.c) */
+  extern int isaac_fast_6a8120(float, uint32_t *);
+  RECOMP_VA(0x6a8120u);
+  int mode = isaac_fastpath_mode();
+  uint32_t xb = recomp_rd32(&s->ZMM0[0]), z = 0u;
+  float x; memcpy(&x, &xb, 4);
+  if (mode == 0 || !isaac_fast_6a8120(x, &z)) { isaac_fastpath_count(0x6a8120u, 1); sub_006a8120__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    sub_006a8120__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    isaac_fastpath_count(0x6a8120u, 2);
+    if (s->EAX != z || s->ESP != esp0 + 4u)
+      isaac_fastpath_mismatch("6a8120", s->EAX, z);
+    return;
+  }
+  s->EAX = z;
+  s->EIP = MEMR32(s->ESP);
+  s->ESP += 4u;
+}
+""",
+    # Entity::GetRenderZ (0x006b1000): thiscall, plain ret, EAX out.
+    0x006b1000: """void sub_006b1000(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x006b1000: host Entity::GetRenderZ (host_fastpath.c) */
+  extern int isaac_fast_get_render_z(uint32_t, uint32_t *);
+  RECOMP_VA(0x6b1000u);
+  int mode = isaac_fastpath_mode();
+  uint32_t z = 0u;
+  if (mode == 0 || !isaac_fast_get_render_z(s->ECX, &z)) { isaac_fastpath_count(0x6b1000u, 1); sub_006b1000__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    sub_006b1000__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    isaac_fastpath_count(0x6b1000u, 2);
+    if (s->EAX != z || s->ESP != esp0 + 4u)
+      isaac_fastpath_mismatch("get_render_z", s->EAX, z);
+    return;
+  }
+  s->EAX = z;
+  s->EIP = MEMR32(s->ESP);
+  s->ESP += 4u;
+}
+""",
+    # KAGE SmartPointer copy-construct (0x0040c550): ECX = dst, [esp+4] = src, ret 4.
+    0x0040c550: """void sub_0040c550(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x0040c550: host SmartPointer copy (host_fastpath.c) */
+  extern int isaac_fast_sp_copy(uint32_t, uint32_t);
+  RECOMP_VA(0x40c550u);
+  int mode = isaac_fastpath_mode();
+  uint32_t dst = s->ECX, src = MEMR32(s->ESP + 4u);
+  if (mode == 0) { isaac_fastpath_count(0x40c550u, 1); sub_0040c550__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    uint32_t d0 = 0, d1 = 0, h = 0; uint16_t cnt0 = 0;
+    int can_snap = isaac_fast_guest_range(dst, 8u) && isaac_fast_guest_range(src, 8u);
+    if (can_snap) {
+      d0 = MEMR32(dst); d1 = MEMR32(dst + 4u); h = MEMR32(src + 4u);
+      if (h && isaac_fast_guest_range(h, 0x18u)) cnt0 = MEMR16(h + 4u);
+    }
+    int ok = can_snap ? isaac_fast_sp_copy(dst, src) : 0;
+    uint32_t hd0 = ok ? MEMR32(dst) : 0, hd1 = ok ? MEMR32(dst + 4u) : 0;
+    uint16_t hcnt = (ok && h) ? MEMR16(h + 4u) : 0;
+    if (ok) { MEMW32(dst, d0); MEMW32(dst + 4u, d1); if (h) MEMW16(h + 4u, cnt0); }
+    sub_0040c550__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0x40c550u, 2);
+      if (s->EAX != dst || s->ESP != esp0 + 8u || MEMR32(dst) != hd0 || MEMR32(dst + 4u) != hd1
+          || (h && MEMR16(h + 4u) != hcnt))
+        isaac_fastpath_mismatch("sp_copy", MEMR32(dst + 4u), hd1);
+    } else {
+      isaac_fastpath_count(0x40c550u, 1);
+    }
+    return;
+  }
+  if (isaac_fast_sp_copy(dst, src)) {
+    s->EAX = dst;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 8u;
+    return;
+  }
+  isaac_fastpath_count(0x40c550u, 1);
+  sub_0040c550__lifted(s);
+}
+""",
+    # KAGE SmartPointer dtor (0x0040c440): ECX = self, plain ret.
+    0x0040c440: """void sub_0040c440(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x0040c440: host SmartPointer dtor (host_fastpath.c) */
+  extern int isaac_fast_sp_dtor(uint32_t);
+  RECOMP_VA(0x40c440u);
+  int mode = isaac_fastpath_mode();
+  uint32_t self = s->ECX;
+  if (mode == 0) { isaac_fastpath_count(0x40c440u, 1); sub_0040c440__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP, h = 0; uint16_t cnt0 = 0;
+    int can_snap = isaac_fast_guest_range(self, 8u);
+    if (can_snap) { h = MEMR32(self + 4u); if (h && isaac_fast_guest_range(h, 0x18u)) cnt0 = MEMR16(h + 4u); }
+    int ok = can_snap ? isaac_fast_sp_dtor(self) : 0;
+    uint16_t hcnt = (ok && h) ? MEMR16(h + 4u) : 0;
+    if (ok && h) MEMW16(h + 4u, cnt0);
+    sub_0040c440__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0x40c440u, 2);
+      if (s->ESP != esp0 + 4u || (h && MEMR16(h + 4u) != hcnt))
+        isaac_fastpath_mismatch("sp_dtor", h ? MEMR16(h + 4u) : 0u, hcnt);
+    } else {
+      isaac_fastpath_count(0x40c440u, 1);
+    }
+    return;
+  }
+  if (isaac_fast_sp_dtor(self)) {
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0x40c440u, 1);
+  sub_0040c440__lifted(s);
+}
+""",
+    # KAGE::GetTimeNs (0x00a68490): plain ret, EDX:EAX = nanoseconds.
+    0x00a68490: """void sub_00a68490(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a68490: host KAGE::GetTimeNs (host_shims_forward.c) */
+  extern uint64_t isaac_time_qpc_ns(void);
+  RECOMP_VA(0xa68490u);
+  if (isaac_fastpath_mode() == 1) {
+    uint64_t ns = isaac_time_qpc_ns();
+    s->EAX = (uint32_t)ns;
+    s->EDX = (uint32_t)(ns >> 32);
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xa68490u, 1);
+  sub_00a68490__lifted(s);
+}
+""",
+    # ---- Release 30 Wave 3 fastpaths ----------------------------------------
+    # ANM2::SpriteSheet::GetTexture (0x00408590): ECX = self, [esp+4] = out, ret 4.
+    0x00408590: """void sub_00408590(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00408590: host ANM2::GetTexture (host_fastpath.c) */
+  extern int isaac_fast_anm2_get_tex(uint32_t, uint32_t);
+  RECOMP_VA(0x408590u);
+  int mode = isaac_fastpath_mode();
+  uint32_t self = s->ECX, out = MEMR32(s->ESP + 4u);
+  if (mode == 0) { isaac_fastpath_count(0x408590u, 1); sub_00408590__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP, d0 = 0, d1 = 0, h = 0; uint16_t cnt0 = 0;
+    int can_snap = isaac_fast_guest_range(out, 8u) && isaac_fast_guest_range(self, 0xa0u);
+    if (can_snap) {
+      d0 = MEMR32(out); d1 = MEMR32(out + 4u); h = MEMR32(self + 0x9cu);
+      if (h && isaac_fast_guest_range(h, 0x18u)) cnt0 = MEMR16(h + 4u);
+    }
+    int ok = can_snap ? isaac_fast_anm2_get_tex(self, out) : 0;
+    uint32_t hd0 = ok ? MEMR32(out) : 0, hd1 = ok ? MEMR32(out + 4u) : 0;
+    uint16_t hcnt = (ok && h) ? MEMR16(h + 4u) : 0;
+    if (ok) { MEMW32(out, d0); MEMW32(out + 4u, d1); if (h) MEMW16(h + 4u, cnt0); }
+    sub_00408590__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0x408590u, 2);
+      if (s->EAX != out || s->ESP != esp0 + 8u || MEMR32(out) != hd0 || MEMR32(out + 4u) != hd1
+          || (h && MEMR16(h + 4u) != hcnt))
+        isaac_fastpath_mismatch("anm2_get_tex", MEMR32(out), hd0);
+    } else {
+      isaac_fastpath_count(0x408590u, 1);
+    }
+    return;
+  }
+  if (isaac_fast_anm2_get_tex(self, out)) {
+    s->EAX = out;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 8u;
+    return;
+  }
+  isaac_fastpath_count(0x408590u, 1);
+  sub_00408590__lifted(s);
+}
+""",
+    # ANM2::RenderLayer early exit (0x00409120): ECX = layer, 5 args, ret 0x14.
+    0x00409120: """void sub_00409120(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00409120: host ANM2::RenderLayer early skip (host_fastpath.c) */
+  extern int isaac_fast_anm2_render_layer_skip(uint32_t, uint32_t, uint32_t);
+  RECOMP_VA(0x409120u);
+  int mode = isaac_fastpath_mode();
+  if (mode != 0 && !g_reentry_eip) {
+    uint32_t layer = s->ECX, frame = MEMR32(s->ESP + 8u), anm2 = MEMR32(s->ESP + 0x14u);
+    if (isaac_fast_anm2_render_layer_skip(layer, frame, anm2)) {
+      if (mode == 1) {
+        s->EIP = MEMR32(s->ESP);
+        s->ESP += 0x18u;
+        return;
+      }
+      uint32_t esp0 = s->ESP;
+      sub_00409120__lifted(s);
+      if (recomp_jmp_pending) recomp_run_pending(s);
+      isaac_fastpath_count(0x409120u, 2);
+      if (s->ESP != esp0 + 0x18u)
+        isaac_fastpath_mismatch("anm2_render_skip", s->ESP - esp0, 0x18u);
+      return;
+    }
+  }
+  isaac_fastpath_count(0x409120u, 1);
+  sub_00409120__lifted(s);
+}
+""",
+    # stb_vorbis copy_samples (0x00aa7e80): fastcall(ECX=channels, EDX=buf), cdecl stack, plain ret.
+    0x00aa7e80: """void sub_00aa7e80(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa7e80: host stb_vorbis copy_samples (host_fastpath.c) */
+  extern int isaac_fast_vorbis_interleave(int32_t, uint32_t, int32_t, uint32_t, int32_t, int32_t);
+  RECOMP_VA(0xaa7e80u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0) { isaac_fastpath_count(0xaa7e80u, 1); sub_00aa7e80__lifted(s); return; }
+  int32_t ch = (int32_t)s->ECX, num_c = (int32_t)MEMR32(s->ESP + 4u);
+  uint32_t buf = s->EDX, data_pp = MEMR32(s->ESP + 8u);
+  int32_t doff = (int32_t)MEMR32(s->ESP + 12u), len = (int32_t)MEMR32(s->ESP + 16u);
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    uint32_t nbytes = (len > 0 && ch > 0 && ch <= 8) ? (uint32_t)len * (uint32_t)ch * 2u : 0u;
+    uint8_t *snap = NULL, *host = NULL;
+    if (nbytes && nbytes <= 0x100000u && isaac_fast_guest_range(buf, nbytes)) {
+      snap = (uint8_t *)malloc(nbytes);
+      host = (uint8_t *)malloc(nbytes);
+      if (snap && host) memcpy(snap, RECOMP_PTR(buf), nbytes);
+    }
+    int ok = isaac_fast_vorbis_interleave(ch, buf, num_c, data_pp, doff, len);
+    if (ok && host && nbytes) {
+      memcpy(host, RECOMP_PTR(buf), nbytes);
+      memcpy(RECOMP_PTR(buf), snap, nbytes);
+    }
+    sub_00aa7e80__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0xaa7e80u, 2);
+      if (s->ESP != esp0 + 4u || (host && nbytes && !isaac_fast_verify_equal(host, buf, nbytes)))
+        isaac_fastpath_mismatch("vorbis_interleave", (uint32_t)len, (uint32_t)ch);
+    } else {
+      isaac_fastpath_count(0xaa7e80u, 1);
+    }
+    free(snap); free(host);
+    return;
+  }
+  if (isaac_fast_vorbis_interleave(ch, buf, num_c, data_pp, doff, len)) {
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa7e80u, 1);
+  sub_00aa7e80__lifted(s);
+}
+""",
+    # ---- Release 31 Vorbis pipeline fastpaths -------------------------------
+    # stb_vorbis vorbis_finish_frame (0x00aa4f20): fastcall(ECX=f, EDX=len),
+    # stack=(left, right), plain ret -> EAX.
+    0x00aa4f20: """void sub_00aa4f20(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa4f20: host stb_vorbis vorbis_finish_frame (host_fastpath.c) */
+  extern int isaac_fast_vorbis_finish_frame(uint32_t, int32_t, int32_t, int32_t, int32_t *);
+  RECOMP_VA(0xaa4f20u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xaa4f20u, 1); sub_00aa4f20__lifted(s); return; }
+  uint32_t f = s->ECX;
+  int32_t len = (int32_t)s->EDX, left = (int32_t)MEMR32(s->ESP + 4u), right = (int32_t)MEMR32(s->ESP + 8u);
+  int32_t hret = 0;
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    int32_t ch = isaac_fast_guest_range(f, 0x59cu) ? (int32_t)MEMR32(f + 4u) : -1;
+    int32_t prev = (ch > 0 && ch <= 16) ? (int32_t)MEMR32(f + 0x3f0u) : -1;
+    int32_t copy_n = len > right ? (len - right) : 0;
+    int32_t max_cb = (left + prev > len) ? (left + prev) : len;
+    int32_t need_pw = prev > copy_n ? prev : copy_n;
+    uint32_t cb_b = (max_cb > 0 && max_cb <= 16384) ? (uint32_t)max_cb * 4u : 0u;
+    uint32_t pw_b = (need_pw > 0 && need_pw <= 16384) ? (uint32_t)need_pw * 4u : 0u;
+    uint32_t tot = (ch > 0 && ch <= 16) ? (uint32_t)ch * (cb_b + pw_b) : 0u;
+    uint8_t *snap = NULL, *host = NULL;
+    int ok = 0;
+    uint32_t prev0 = 0u, sout0 = 0u, hprev = 0u, hsout = 0u;
+    if (ch > 0 && ch <= 16 && prev >= 0 && len >= 0 && left >= 0 && right >= 0 && tot <= 0x200000u) {
+      snap = (uint8_t *)malloc(tot ? tot : 1u);
+      host = (uint8_t *)malloc(tot ? tot : 1u);
+      if (snap && host) {
+        prev0 = MEMR32(f + 0x3f0u); sout0 = MEMR32(f + 0x598u);
+        int rng_ok = 1;
+        for (int32_t c = 0; c < ch; ++c) {
+          uint32_t cbv = MEMR32(f + 0x330u + (uint32_t)c * 4u), pwv = MEMR32(f + 0x3b0u + (uint32_t)c * 4u);
+          if ((cb_b && !isaac_fast_guest_range(cbv, cb_b)) || (pw_b && !isaac_fast_guest_range(pwv, pw_b))) { rng_ok = 0; break; }
+          if (cb_b) memcpy(snap + (uint32_t)c * (cb_b + pw_b), RECOMP_PTR(cbv), cb_b);
+          if (pw_b) memcpy(snap + (uint32_t)c * (cb_b + pw_b) + cb_b, RECOMP_PTR(pwv), pw_b);
+        }
+        if (rng_ok) ok = isaac_fast_vorbis_finish_frame(f, len, left, right, &hret);
+        if (ok) {
+          hprev = MEMR32(f + 0x3f0u); hsout = MEMR32(f + 0x598u);
+          for (int32_t c = 0; c < ch; ++c) {
+            uint32_t cbv = MEMR32(f + 0x330u + (uint32_t)c * 4u), pwv = MEMR32(f + 0x3b0u + (uint32_t)c * 4u);
+            if (cb_b) { memcpy(host + (uint32_t)c * (cb_b + pw_b), RECOMP_PTR(cbv), cb_b); memcpy(RECOMP_PTR(cbv), snap + (uint32_t)c * (cb_b + pw_b), cb_b); }
+            if (pw_b) { memcpy(host + (uint32_t)c * (cb_b + pw_b) + cb_b, RECOMP_PTR(pwv), pw_b); memcpy(RECOMP_PTR(pwv), snap + (uint32_t)c * (cb_b + pw_b) + cb_b, pw_b); }
+          }
+          MEMW32(f + 0x3f0u, prev0); MEMW32(f + 0x598u, sout0);
+        }
+      }
+    }
+    sub_00aa4f20__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0xaa4f20u, 2);
+      int eq = (s->ESP == esp0 + 4u && (int32_t)s->EAX == hret && MEMR32(f + 0x3f0u) == hprev && MEMR32(f + 0x598u) == hsout);
+      for (int32_t c = 0; eq && c < ch; ++c) {
+        uint32_t cbv = MEMR32(f + 0x330u + (uint32_t)c * 4u), pwv = MEMR32(f + 0x3b0u + (uint32_t)c * 4u);
+        if (cb_b && !isaac_fast_verify_equal(host + (uint32_t)c * (cb_b + pw_b), cbv, cb_b)) eq = 0;
+        if (pw_b && !isaac_fast_verify_equal(host + (uint32_t)c * (cb_b + pw_b) + cb_b, pwv, pw_b)) eq = 0;
+      }
+      if (!eq) isaac_fastpath_mismatch("vorbis_finish_frame", s->EAX, (uint32_t)hret);
+    } else {
+      isaac_fastpath_count(0xaa4f20u, 1);
+    }
+    free(snap); free(host);
+    return;
+  }
+  if (isaac_fast_vorbis_finish_frame(f, len, left, right, &hret)) {
+    s->EAX = (uint32_t)hret;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa4f20u, 1);
+  sub_00aa4f20__lifted(s);
+}
+""",
+    # stb_vorbis compute_floor1 (0x00aa40e0): fastcall(ECX=f, EDX=map),
+    # stack=(ch, n, output, finalY), plain ret -> EAX.
+    0x00aa40e0: """void sub_00aa40e0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa40e0: host stb_vorbis compute_floor1 (host_fastpath.c) */
+  extern int isaac_fast_vorbis_compute_floor1(uint32_t, uint32_t, int32_t, int32_t, uint32_t, uint32_t, int32_t *);
+  RECOMP_VA(0xaa40e0u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xaa40e0u, 1); sub_00aa40e0__lifted(s); return; }
+  uint32_t f = s->ECX, map = s->EDX;
+  int32_t ch = (int32_t)MEMR32(s->ESP + 4u), n = (int32_t)MEMR32(s->ESP + 8u), hret = 0;
+  uint32_t output = MEMR32(s->ESP + 12u), finalY = MEMR32(s->ESP + 16u);
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    int32_t n2 = n >> 1;
+    uint32_t nb = (n2 > 0 && n2 <= 8192) ? (uint32_t)n2 * 4u : 0u;
+    uint8_t *snap = NULL, *host = NULL;
+    uint32_t err0 = 0u, herr = 0u;
+    int ok = 0;
+    if (nb && output && isaac_fast_guest_range(output, nb) && isaac_fast_guest_range(f, 0x118u)) {
+      snap = (uint8_t *)malloc(nb); host = (uint8_t *)malloc(nb);
+      if (snap && host) {
+        memcpy(snap, RECOMP_PTR(output), nb); err0 = MEMR32(f + 0x74u);
+        ok = isaac_fast_vorbis_compute_floor1(f, map, ch, n, output, finalY, &hret);
+        if (ok) {
+          memcpy(host, RECOMP_PTR(output), nb); herr = MEMR32(f + 0x74u);
+          memcpy(RECOMP_PTR(output), snap, nb); MEMW32(f + 0x74u, err0);
+        }
+      }
+    }
+    sub_00aa40e0__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0xaa40e0u, 2);
+      if (s->ESP != esp0 + 4u || (int32_t)s->EAX != hret || MEMR32(f + 0x74u) != herr
+          || !isaac_fast_verify_equal(host, output, nb))
+        isaac_fastpath_mismatch("vorbis_compute_floor1", s->EAX, (uint32_t)hret);
+    } else {
+      isaac_fastpath_count(0xaa40e0u, 1);
+    }
+    free(snap); free(host);
+    return;
+  }
+  if (isaac_fast_vorbis_compute_floor1(f, map, ch, n, output, finalY, &hret)) {
+    s->EAX = (uint32_t)hret;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa40e0u, 1);
+  sub_00aa40e0__lifted(s);
+}
+""",
+    # stb_vorbis decode_residue (0x00aa2850): fastcall(ECX=f, EDX=res_bufs),
+    # stack=(ch, n2, rn, do_not_decode), plain ret.
+    0x00aa2850: """void sub_00aa2850(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa2850: host stb_vorbis decode_residue (host_fastpath.c) */
+  extern int isaac_vorbis_guest_get8(CpuState *, uint32_t);
+  extern int isaac_fast_vorbis_decode_residue(uint32_t, uint32_t, int32_t, int32_t, uint32_t, uint32_t,
+                                              CpuState *, int (*)(CpuState *, uint32_t));
+  extern void *isaac_fast_vorbis_res_snap(uint32_t, uint32_t, uint32_t, int32_t);
+  extern void isaac_fast_vorbis_res_restore(const void *);
+  extern int isaac_fast_vorbis_res_equal(const void *);
+  RECOMP_VA(0xaa2850u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xaa2850u, 1); sub_00aa2850__lifted(s); return; }
+  uint32_t f = s->ECX, rbufs = s->EDX;
+  int32_t ch = (int32_t)MEMR32(s->ESP + 4u), n2 = (int32_t)MEMR32(s->ESP + 8u);
+  uint32_t rn = MEMR32(s->ESP + 12u), dnd = MEMR32(s->ESP + 16u);
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    uint32_t o0 = (ch == 2 && isaac_fast_guest_range(rbufs, 8u)) ? MEMR32(rbufs) : 0u;
+    uint32_t o1 = (ch == 2 && isaac_fast_guest_range(rbufs, 8u)) ? MEMR32(rbufs + 4u) : 0u;
+    void *before = (ch == 2) ? isaac_fast_vorbis_res_snap(f, o0, o1, n2) : NULL;
+    int ok = before ? isaac_fast_vorbis_decode_residue(f, rbufs, ch, n2, rn, dnd, NULL, NULL) : 0;
+    void *after = ok ? isaac_fast_vorbis_res_snap(f, o0, o1, n2) : NULL;
+    if (before) isaac_fast_vorbis_res_restore(before);
+    sub_00aa2850__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (after) {
+      isaac_fastpath_count(0xaa2850u, 2);
+      if (s->ESP != esp0 + 4u || !isaac_fast_vorbis_res_equal(after))
+        isaac_fastpath_mismatch("vorbis_decode_residue", rn, (uint32_t)n2);
+      free(after);
+    } else {
+      isaac_fastpath_count(0xaa2850u, 1);
+    }
+    free(before);
+    return;
+  }
+  if (isaac_fast_vorbis_decode_residue(f, rbufs, ch, n2, rn, dnd, s, isaac_vorbis_guest_get8)) {
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa2850u, 1);
+  sub_00aa2850__lifted(s);
+}
+""",
+    # stb_vorbis vorbis_decode_packet_rest (0x00aa44d0): fastcall(ECX=f, EDX=len_p),
+    # stack=(m, left_start, left_end, right_start, right_end, p_left), plain ret -> EAX.
+    0x00aa44d0: """void sub_00aa44d0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00aa44d0: host stb_vorbis vorbis_decode_packet_rest (host_fastpath.c) */
+  extern int isaac_vorbis_guest_get8(CpuState *, uint32_t);
+  extern int isaac_fast_vorbis_decode_packet_rest(uint32_t, uint32_t, uint32_t, int32_t, int32_t,
+                                                  int32_t, int32_t, uint32_t, CpuState *,
+                                                  int (*)(CpuState *, uint32_t), int32_t *);
+  extern void *isaac_fast_vorbis_pkt_snap(uint32_t, uint32_t, uint32_t, uint32_t);
+  extern void isaac_fast_vorbis_pkt_restore(const void *);
+  extern int isaac_fast_vorbis_pkt_equal(const void *);
+  RECOMP_VA(0xaa44d0u);
+  int mode = isaac_fastpath_mode();
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xaa44d0u, 1); sub_00aa44d0__lifted(s); return; }
+  uint32_t f = s->ECX, len_p = s->EDX, m = MEMR32(s->ESP + 4u);
+  int32_t ls = (int32_t)MEMR32(s->ESP + 8u), le = (int32_t)MEMR32(s->ESP + 12u);
+  int32_t rs = (int32_t)MEMR32(s->ESP + 16u), re = (int32_t)MEMR32(s->ESP + 20u);
+  uint32_t p_left = MEMR32(s->ESP + 24u);
+  int32_t hret = 0;
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    void *before = isaac_fast_vorbis_pkt_snap(f, len_p, p_left, m);
+    int ok = before ? isaac_fast_vorbis_decode_packet_rest(f, len_p, m, ls, le, rs, re, p_left, NULL, NULL, &hret) : 0;
+    void *after = ok ? isaac_fast_vorbis_pkt_snap(f, len_p, p_left, m) : NULL;
+    if (before) isaac_fast_vorbis_pkt_restore(before);
+    sub_00aa44d0__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (after) {
+      isaac_fastpath_count(0xaa44d0u, 2);
+      if (s->ESP != esp0 + 4u || (int32_t)s->EAX != hret || !isaac_fast_vorbis_pkt_equal(after))
+        isaac_fastpath_mismatch("vorbis_decode_packet_rest", s->EAX, (uint32_t)hret);
+      free(after);
+    } else {
+      isaac_fastpath_count(0xaa44d0u, 1);
+    }
+    free(before);
+    return;
+  }
+  if (isaac_fast_vorbis_decode_packet_rest(f, len_p, m, ls, le, rs, re, p_left, s, isaac_vorbis_guest_get8, &hret)) {
+    s->EAX = (uint32_t)hret;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 4u;
+    return;
+  }
+  isaac_fastpath_count(0xaa44d0u, 1);
+  sub_00aa44d0__lifted(s);
+}
+""",
+    # KAGE SmartPointer::operator= (0x0040c3b0): ECX = dst, [esp+4] = src, ret 4.
+    0x0040c3b0: """void sub_0040c3b0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x0040c3b0: host SmartPointer::operator= (host_fastpath.c) */
+  extern int isaac_fast_sp_assign(uint32_t, uint32_t);
+  RECOMP_VA(0x40c3b0u);
+  int mode = isaac_fastpath_mode();
+  uint32_t dst = s->ECX, src = MEMR32(s->ESP + 4u);
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0x40c3b0u, 1); sub_0040c3b0__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP, d0 = 0, d1 = 0, oh = 0, nh = 0;
+    uint16_t ocnt0 = 0, ncnt0 = 0;
+    int can_snap = isaac_fast_guest_range(dst, 8u) && isaac_fast_guest_range(src, 8u);
+    if (can_snap) {
+      d0 = MEMR32(dst); d1 = MEMR32(dst + 4u); oh = d1; nh = MEMR32(src + 4u);
+      if (oh && isaac_fast_guest_range(oh, 0x18u)) ocnt0 = MEMR16(oh + 4u);
+      if (nh && isaac_fast_guest_range(nh, 0x18u)) ncnt0 = MEMR16(nh + 4u);
+    }
+    int ok = can_snap ? isaac_fast_sp_assign(dst, src) : 0;
+    uint32_t hd0 = ok ? MEMR32(dst) : 0, hd1 = ok ? MEMR32(dst + 4u) : 0;
+    uint16_t hocnt = (ok && oh) ? MEMR16(oh + 4u) : 0, hncnt = (ok && nh) ? MEMR16(nh + 4u) : 0;
+    if (ok) {
+      MEMW32(dst, d0); MEMW32(dst + 4u, d1);
+      if (oh) MEMW16(oh + 4u, ocnt0);
+      if (nh && nh != oh) MEMW16(nh + 4u, ncnt0);
+    }
+    sub_0040c3b0__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0x40c3b0u, 2);
+      if (s->EAX != dst || s->ESP != esp0 + 8u || MEMR32(dst) != hd0 || MEMR32(dst + 4u) != hd1
+          || (oh && MEMR16(oh + 4u) != hocnt) || (nh && MEMR16(nh + 4u) != hncnt))
+        isaac_fastpath_mismatch("sp_assign", MEMR32(dst + 4u), hd1);
+    } else {
+      isaac_fastpath_count(0x40c3b0u, 1);
+    }
+    return;
+  }
+  if (isaac_fast_sp_assign(dst, src)) {
+    s->EAX = dst;
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 8u;
+    return;
+  }
+  isaac_fastpath_count(0x40c3b0u, 1);
+  sub_0040c3b0__lifted(s);
+}
+""",
+    # QuadBatch::SetTexture/State (0x00a66e30): ECX = self, [esp+4] = tex_ptr, ret 4.
+    0x00a66e30: """void sub_00a66e30(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a66e30: host texture-map O(1) cache + batch state (host_fastpath.c) */
+  extern int isaac_fast_a66e30(uint32_t, uint32_t);
+  RECOMP_VA(0xa66e30u);
+  int mode = isaac_fastpath_mode();
+  uint32_t self = s->ECX, tex = MEMR32(s->ESP + 4u);
+  if (mode == 0 || g_reentry_eip) { isaac_fastpath_count(0xa66e30u, 1); sub_00a66e30__lifted(s); return; }
+  if (mode == 2) {
+    uint32_t esp0 = s->ESP;
+    uint8_t snap_self[0x38], host_self[0x38];
+    uint32_t oh = 0u, nh = 0u, dbeg = 0u, dbytes = 0u;
+    uint16_t ocnt0 = 0u, ncnt0 = 0u, hocnt = 0u, hncnt = 0u;
+    uint8_t *snap_v = NULL, *host_v = NULL;
+    int ok = 0;
+    if (isaac_fast_guest_range(self, 0x38u)) {
+      memcpy(snap_self, RECOMP_PTR(self), 0x38u);
+      oh = MEMR32(self + 0xcu);
+      if (oh && isaac_fast_guest_range(oh, 0x18u)) ocnt0 = MEMR16(oh + 4u);
+      uint32_t shader = MEMR32(0x00c379b8u);
+      if (shader && isaac_fast_guest_range(shader, 0x4cu)) {
+        uint32_t sb = MEMR32(shader + 0x40u), se = MEMR32(shader + 0x44u);
+        dbeg = MEMR32(self + 0x28u);
+        uint32_t dcap = MEMR32(self + 0x30u);
+        if (se >= sb && dcap >= dbeg && se - sb <= dcap - dbeg && se - sb <= 0x10000u) {
+          dbytes = se - sb;
+          if (dbytes && isaac_fast_guest_range(dbeg, dbytes)) {
+            snap_v = (uint8_t *)malloc(dbytes); host_v = (uint8_t *)malloc(dbytes);
+            if (snap_v && host_v) memcpy(snap_v, RECOMP_PTR(dbeg), dbytes);
+          }
+        }
+      }
+      if (!dbytes || (snap_v && host_v)) {
+        ok = isaac_fast_a66e30(self, tex);
+        if (ok) {
+          memcpy(host_self, RECOMP_PTR(self), 0x38u);
+          nh = MEMR32(self + 0xcu);
+          if (oh) hocnt = MEMR16(oh + 4u);
+          if (nh) { hncnt = MEMR16(nh + 4u); ncnt0 = (nh == oh) ? ocnt0 : (uint16_t)(hncnt - 1u); }
+          if (dbytes) { memcpy(host_v, RECOMP_PTR(dbeg), dbytes); memcpy(RECOMP_PTR(dbeg), snap_v, dbytes); }
+          memcpy(RECOMP_PTR(self), snap_self, 0x38u);
+          if (oh) MEMW16(oh + 4u, ocnt0);
+          if (nh && nh != oh) MEMW16(nh + 4u, ncnt0);
+        }
+      }
+    }
+    sub_00a66e30__lifted(s);
+    if (recomp_jmp_pending) recomp_run_pending(s);
+    if (ok) {
+      isaac_fastpath_count(0xa66e30u, 2);
+      if (s->ESP != esp0 + 8u || memcmp(RECOMP_PTR(self), host_self, 0x38u) != 0
+          || (oh && MEMR16(oh + 4u) != hocnt) || (nh && MEMR16(nh + 4u) != hncnt)
+          || (dbytes && !isaac_fast_verify_equal(host_v, dbeg, dbytes)))
+        isaac_fastpath_mismatch("a66e30", tex, MEMR32(self + 8u));
+    } else {
+      isaac_fastpath_count(0xa66e30u, 1);
+    }
+    free(snap_v); free(host_v);
+    return;
+  }
+  if (isaac_fast_a66e30(self, tex)) {
+    s->EIP = MEMR32(s->ESP);
+    s->ESP += 8u;
+    return;
+  }
+  isaac_fastpath_count(0xa66e30u, 1);
+  sub_00a66e30__lifted(s);
+}
+""",
+    # ---- Release 31 Hog #2 WebGL + QuadBatch fastpaths (host_gl_fast.c) ----
+    # QuadBatch::PackQuads (0x00a671b0): ECX=self, [ESP+4]=uvs, [ESP+8]=quads, [ESP+12]=count, ret 0x10.
+    0x00a671b0: """void sub_00a671b0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a671b0: zero-alloc native QuadBatch vertex packer (host_gl_fast.c) */
+  extern int isaac_fast_quad_pack_all(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
+  extern int isaac_fast_quad_pack_verify_run(uint32_t, uint32_t, uint32_t, uint32_t);
+  extern void isaac_fast_quad_pack_verify_check(uint32_t);
+  RECOMP_VA(0xa671b0u);
+  int mode = isaac_fastpath_mode();
+  if (mode != 0 && !g_reentry_eip) {
+    uint32_t self = s->ECX, uvs = MEMR32(s->ESP + 4u), quads = MEMR32(s->ESP + 8u), count = MEMR32(s->ESP + 12u);
+    if (mode == 1) {
+      uint32_t dst = 0u;
+      if (isaac_fast_quad_pack_all(self, uvs, quads, count, &dst)) {
+        s->EAX = dst;
+        s->EIP = MEMR32(s->ESP);
+        s->ESP += 0x14u;
+        return;
+      }
+    } else {
+      int vok = isaac_fast_quad_pack_verify_run(self, uvs, quads, count);
+      sub_00a671b0__lifted(s);
+      if (recomp_jmp_pending) recomp_run_pending(s);
+      if (vok) isaac_fast_quad_pack_verify_check(s->EAX);
+      else isaac_fastpath_count(0xa671b0u, 1);
+      return;
+    }
+  }
+  isaac_fastpath_count(0xa671b0u, 1);
+  sub_00a671b0__lifted(s);
+}
+""",
+    # QuadBatch::Flush (0x00a67bd0): ECX=self, plain ret, returns EAX=nbytes.
+    0x00a67bd0: """void sub_00a67bd0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a67bd0: direct WebGL2 QuadBatch::Flush (host_gl_fast.c) */
+  extern int isaac_fast_quad_flush(uint32_t, uint32_t *);
+  RECOMP_VA(0xa67bd0u);
+  if (isaac_fastpath_mode() == 1 && !g_reentry_eip) {
+    uint32_t nbytes = 0u;
+    if (isaac_fast_quad_flush(s->ECX, &nbytes)) {
+      s->EAX = nbytes;
+      s->EIP = MEMR32(s->ESP);
+      s->ESP += 4u;
+      return;
+    }
+  }
+  isaac_fastpath_count(0xa67bd0u, 1);
+  sub_00a67bd0__lifted(s);
+}
+""",
+    # OpenGLShader::BindVertexAttribs (0x00a24ca0): ECX=shader, [ESP+4]=base_ptr, [ESP+12]=stride, ret 0xc.
+    0x00a24ca0: """void sub_00a24ca0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a24ca0: cached vertex attrib bind (host_gl_fast.c) */
+  extern int isaac_fast_shader_bind_attribs(uint32_t, uint32_t, uint32_t);
+  RECOMP_VA(0xa24ca0u);
+  if (isaac_fastpath_mode() == 1 && !g_reentry_eip) {
+    if (isaac_fast_shader_bind_attribs(s->ECX, MEMR32(s->ESP + 4u), MEMR32(s->ESP + 12u))) {
+      s->EIP = MEMR32(s->ESP);
+      s->ESP += 0x10u;
+      return;
+    }
+  }
+  isaac_fastpath_count(0xa24ca0u, 1);
+  sub_00a24ca0__lifted(s);
+}
+""",
+    # OpenGLShader::UnbindVertexAttribs (0x00a24dd0): ECX=shader, ret 0xc.
+    0x00a24dd0: """void sub_00a24dd0(CpuState *restrict s) {
+  /* LIFT-PATCH wrap 0x00a24dd0: cached vertex attrib unbind (host_gl_fast.c) */
+  extern int isaac_fast_shader_unbind_attribs(uint32_t);
+  RECOMP_VA(0xa24dd0u);
+  if (isaac_fastpath_mode() == 1 && !g_reentry_eip) {
+    if (isaac_fast_shader_unbind_attribs(s->ECX)) {
+      s->EIP = MEMR32(s->ESP);
+      s->ESP += 0x10u;
+      return;
+    }
+  }
+  isaac_fastpath_count(0xa24dd0u, 1);
+  sub_00a24dd0__lifted(s);
+}
+""",
 }
 
 
@@ -1882,6 +2968,53 @@ PROBE_PATCHES: dict[int, str] = {
   if (on) isaac_probe_hit(0xa17f41u, s->EAX, out, out ? MEMR32(out) : 0xffffffffu);
 }
 """,
+    # Release 31: invalidate the host 0x00c37988 texture-map cache across all 5
+    # functions in the binary that mutate 0x00c37988 (no registers/ESP/EIP touched).
+    0x00a11f30: """void sub_00a11f30(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa11f30u);
+  isaac_fast_texmap_invalidate();
+  sub_00a11f30__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
+    0x00a120f0: """void sub_00a120f0(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa120f0u);
+  isaac_fast_texmap_invalidate();
+  sub_00a120f0__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
+    0x00a121b0: """void sub_00a121b0(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa121b0u);
+  isaac_fast_texmap_invalidate();
+  sub_00a121b0__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
+    0x00a12c00: """void sub_00a12c00(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa12c00u);
+  isaac_fast_texmap_invalidate();
+  sub_00a12c00__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
+    0x00a13060: """void sub_00a13060(CpuState *restrict s) {
+  extern void isaac_fast_texmap_invalidate(void);
+  RECOMP_VA(0xa13060u);
+  isaac_fast_texmap_invalidate();
+  sub_00a13060__lifted(s);
+  if (recomp_jmp_pending) recomp_run_pending(s);
+  isaac_fast_texmap_invalidate();
+}
+""",
 }
 
 
@@ -1908,61 +3041,57 @@ def apply_wrap_patches(lift_dir: Path, check_only: bool = False) -> list[Path]:
     stale wrapper in the tree)."""
     touched: list[Path] = []
     tus = sorted(lift_dir.glob("lifted_*.c"))
-    for va, body in list(WRAP_PATCHES.items()) + list(PROBE_PATCHES.items()):
-        name = "sub_%08x" % va
-        for tu in tus:
-            text = tu.read_text(encoding="utf-8")
+    all_wraps = list(WRAP_PATCHES.items()) + list(PROBE_PATCHES.items())
+    wrap_map = dict(all_wraps)
+    live = set(wrap_map)
+    found_vas: set[int] = set()
+    fn_re = re.compile(r"^void (sub_([0-9a-f]{8}))(__lifted)?\(CpuState \*restrict s\) \{", re.M)
+    for tu in tus:
+        text = tu.read_text(encoding="utf-8")
+        present_lifted: set[int] = set()
+        present_plain: set[int] = set()
+        for m in fn_re.finditer(text):
+            va = int(m.group(2), 16)
+            if m.group(3):
+                present_lifted.add(va)
+            else:
+                present_plain.add(va)
+        tu_vas = present_lifted | present_plain
+        changed = False
+        for va in sorted(tu_vas & live):
+            found_vas.add(va)
+            name = "sub_%08x" % va
+            body = wrap_map[va]
             if ("void %s__lifted(CpuState *restrict s) {" % name) in text:
                 cur = find_function(text, name)         # already wrapped: is the wrapper current?
                 if cur is None:
                     raise SystemExit("wrap-patch %s: lifted body renamed but no wrapper found in %s" % (name, tu.name))
                 if text[cur[0]:cur[1]] != body:
                     if not check_only:
-                        tu.write_text(text[:cur[0]] + body + text[cur[1]:], encoding="utf-8")
-                        _drop_objects(tu)
+                        text = text[:cur[0]] + body + text[cur[1]:]
                         print("wrap-patch %s: wrapper text changed, replaced in %s" % (name, tu.name))
-                    touched.append(tu)
-                break
+                    changed = True
+                continue
             span = find_function(text, name, split_too=True)
             if span is None:
                 continue
             if check_only:
-                touched.append(tu)
-                break
+                changed = True
+                continue
             start, end = span
             lifted = text[start:end].replace("void %s(CpuState *restrict s) {" % name,
                                              "void %s__lifted(CpuState *restrict s) {" % name, 1)
             decl = "void %s__lifted(CpuState *restrict s);\n" % name
             text = text[:start] + decl + lifted + "\n" + body + text[end:]
-            tu.write_text(text, encoding="utf-8")
-            obj = tu.with_suffix(".o")
-            if obj.exists():
-                obj.unlink()
-            for fast in tu.parent.glob(tu.stem + ".fast.o"):
-                fast.unlink()
-            touched.append(tu)
+            changed = True
             print("wrap-patch %s: lifted body kept as %s__lifted, host wrapper installed in %s"
                   % (name, name, tu.name))
-            break
-        else:
-            # No TU has the function. A lift of part of the image has only some
-            # of them, so this is not an error by itself -- but it is said, and
-            # the REPENTOGON layer's hooks are checked against the lift
-            # afterwards (scripts/recomp/rgon/tools/hook_table.py --lift).
-            if tus:
-                print("wrap-patch %s: NOT INSTALLED, no such function in %s" % (name, lift_dir))
-    # a retired wrapper (round 51): a TU still holding sub_X__lifted for an X
-    # no longer in WRAP_PATCHES / PROBE_PATCHES gets its lifted body back under
-    # its own name; the wrapper and its forward declaration go (the retired
-    # wrapper's host function went with it, and the TU would not compile)
-    live = set(WRAP_PATCHES) | set(PROBE_PATCHES)
-    for tu in tus:
-        text = tu.read_text(encoding="utf-8")
-        changed = False
-        for m in list(re.finditer(r"void (sub_([0-9a-f]{8}))__lifted\(CpuState \*restrict s\) \{", text)):
-            name, va = m.group(1), int(m.group(2), 16)
-            if va in live:
-                continue
+        # a retired wrapper (round 51): a TU still holding sub_X__lifted for an X
+        # no longer in WRAP_PATCHES / PROBE_PATCHES gets its lifted body back under
+        # its own name; the wrapper and its forward declaration go (the retired
+        # wrapper's host function went with it, and the TU would not compile)
+        for va in sorted(present_lifted - live):
+            name = "sub_%08x" % va
             span = find_function(text, name)
             if span is None:
                 raise SystemExit("wrap-patch %s: retired, but its wrapper was not found in %s" % (name, tu.name))
@@ -1977,6 +3106,10 @@ def apply_wrap_patches(lift_dir: Path, check_only: bool = False) -> list[Path]:
             if not check_only:
                 tu.write_text(text, encoding="utf-8")
                 _drop_objects(tu)
+    if tus:
+        for va, _ in all_wraps:
+            if va not in found_vas:
+                print("wrap-patch sub_%08x: NOT INSTALLED, no such function in %s" % (va, lift_dir))
     return touched
 
 
@@ -2219,6 +3352,360 @@ def apply_ret_eip(lift_dir: Path, check_only: bool = False) -> list[Path]:
     return touched
 
 
+# --- Release 34: dead recomp_jmp_pending elimination ------------------------
+# Every direct call emits `sub_X(s); if (recomp_jmp_pending) recomp_run_pending(s);`
+# so cross-function parked tail jumps execute without growing the Wasm stack.
+# Because every call to a parking function drains `recomp_jmp_pending` back to
+# 0 before returning, a callee can ONLY return with `recomp_jmp_pending != 0`
+# if its own body (or a split part / unchecked bare callee / hand-written body)
+# parks a jump. Fixed-point induction proves ~83% (~117k) of direct call checks
+# are statically dead; removing them cuts ~2.5 MiB raw / ~680 KB deflate-9 AND
+# speeds up lifted calls. ISAAC_DEAD_PENDING=0 skips the pass.
+DEAD_PEND_DEF = re.compile(
+    r"^(?:static )?void (?:__attribute__\(\(noinline\)\) )?(sub_[0-9a-f]{8}[A-Za-z0-9_]*)\(",
+    re.M,
+)
+DEAD_PEND_CALL = re.compile(
+    r"(sub_[0-9a-f]{8}[A-Za-z0-9_]*)\(s\); if \(recomp_jmp_pending\) recomp_run_pending\(s\);"
+)
+DEAD_PEND_BARE = re.compile(
+    r"\b(sub_[0-9a-f]{8}[A-Za-z0-9_]*)\(s\);(?!\s*if\s*\(recomp_jmp_pending\))"
+)
+
+
+def _mark_owner_parks(fn: str, parks: set[str]) -> bool:
+    added = False
+    if fn not in parks:
+        parks.add(fn)
+        added = True
+    if "__p" in fn:
+        base = fn.split("__p", 1)[0]
+        if base not in parks:
+            parks.add(base)
+            added = True
+        if base.endswith("__lifted"):
+            pub = base[:-len("__lifted")]
+            if pub not in parks:
+                parks.add(pub)
+                added = True
+    elif fn.endswith("__lifted"):
+        pub = fn[:-len("__lifted")]
+        if pub not in parks:
+            parks.add(pub)
+            added = True
+    return added
+
+
+def apply_dead_pending(lift_dir: Path, check_only: bool = False) -> list[Path]:
+    """Strip provably-dead `if (recomp_jmp_pending) recomp_run_pending(s);`
+    checks after direct calls to non-parking functions. Idempotent."""
+    import os
+    if os.environ.get("ISAAC_DEAD_PENDING") == "0":
+        print("dead-pending: skipped (ISAAC_DEAD_PENDING=0)")
+        return []
+    tus = sorted(lift_dir.glob("lifted_*.c"))
+    if not tus:
+        return []
+    texts: dict[Path, str] = {}
+    defined_funcs: set[str] = set()
+    parks: set[str] = set()
+    bare_callees: dict[str, set[str]] = {}
+    for tu in tus:
+        txt = _read_tu(tu)
+        texts[tu] = txt
+        parts = DEAD_PEND_DEF.split(txt)
+        for i in range(1, len(parts), 2):
+            fn, body = parts[i], parts[i + 1]
+            defined_funcs.add(fn)
+            if "recomp_jmp_pending =" in body or "recomp_jump_indirect" in body:
+                _mark_owner_parks(fn, parks)
+            bcs = set(DEAD_PEND_BARE.findall(body))
+            if bcs:
+                bare_callees.setdefault(fn, set()).update(bcs)
+    # Conservatively mark hand-written guest bodies (missing_fns.c) as may-park.
+    mf = Path(__file__).resolve().parent.parent / "host" / "src" / "missing_fns.c"
+    if mf.exists():
+        for m in DEAD_PEND_DEF.finditer(mf.read_text(encoding="utf-8", errors="ignore")):
+            _mark_owner_parks(m.group(1), parks)
+    # Fixed-point propagation: any function with an unchecked bare call to a
+    # parking callee could itself return with recomp_jmp_pending != 0.
+    changed = True
+    while changed:
+        changed = False
+        for fn, callees in bare_callees.items():
+            if fn not in parks and (callees & parks):
+                if _mark_owner_parks(fn, parks):
+                    changed = True
+    touched: list[Path] = []
+    total = 0
+    for tu in tus:
+        txt = texts[tu]
+        n_tu = 0
+
+        def _repl(m: re.Match[str]) -> str:
+            nonlocal n_tu
+            callee = m.group(1)
+            if callee in defined_funcs and callee not in parks:
+                n_tu += 1
+                return callee + "(s);"
+            return m.group(0)
+
+        new = DEAD_PEND_CALL.sub(_repl, txt)
+        if not n_tu:
+            continue
+        total += n_tu
+        touched.append(tu)
+        if not check_only:
+            _write_tu(tu, new)
+            _drop_objects(tu)
+    print("dead-pending: %d provably-dead pending check(s) %s in %d TU(s) (%d parking funcs)"
+          % (total, "to drop" if check_only else "dropped", len(touched), len(parks)))
+    return touched
+
+
+# --- Release 34: profile-guided cold-function __attribute__((minsize)) ------
+# Across 7 V8 CPU profiles (boot, vanilla, heavy vanilla, rooms vanilla, heavy
+# Fiend Folio, rooms Fiend Folio, world Fiend Folio, Room 3068 — 74 s active /
+# 25.8 s lifted), only 1,253 of 26,578 lifted functions were ever touched.
+# Keeping all 1,391 hot/wrapped/patched/main functions at full -O3 while
+# tagging the remaining ~25,300 cold functions (and cold split parts) with
+# __attribute__((minsize)) on their own preceding line (preserving column-0
+# `void sub_...` markers for check_lifted/mkdispatch/mkstubs) cuts ~3+ MiB raw
+# / ~1.0+ MiB deflate-9 with 0% FPS regression (paired with -mllvm
+# -inline-threshold=45 in build_boot.py so 1-instruction recomp_rt.h helpers
+# stay inlined). ISAAC_COLD_MINSIZE=0 skips the pass.
+HOT_LIFTED_VAS: frozenset[int] = frozenset({
+    0x00407170, 0x004071c0, 0x00407240, 0x00407250, 0x00407270, 0x00407280, 0x004072e0, 0x004073c0, 0x004073d0, 0x00407420,
+    0x004074c0, 0x00407a60, 0x00407f10, 0x004081d0, 0x00408310, 0x00408590, 0x00408640, 0x00408830, 0x00408b90, 0x00408c10,
+    0x00408c90, 0x00408d00, 0x00408e00, 0x00409030, 0x00409100, 0x00409120, 0x004098a0, 0x00409c08, 0x00409cb0, 0x0040a030,
+    0x0040a080, 0x0040a0d0, 0x0040a140, 0x0040a1b0, 0x0040a220, 0x0040a380, 0x0040a5d0, 0x0040a690, 0x0040a6e0, 0x0040a780,
+    0x0040a7e0, 0x0040aaf0, 0x0040ace0, 0x0040add0, 0x0040ae70, 0x0040b1d0, 0x0040b200, 0x0040b220, 0x0040b430, 0x0040b590,
+    0x0040bcd0, 0x0040bd50, 0x0040bec0, 0x0040bf20, 0x0040bf30, 0x0040c000, 0x0040c1e0, 0x0040c200, 0x0040c210, 0x0040c3b0,
+    0x0040c440, 0x0040c4a0, 0x0040c550, 0x0040c5c0, 0x0040c630, 0x0040c690, 0x0040c6b0, 0x0040c7f0, 0x0040cae0, 0x0040cb50,
+    0x0040cc10, 0x0040ccd0, 0x0040cf00, 0x0040cf50, 0x0040d040, 0x0040d850, 0x0040db90, 0x0040dbed, 0x0040dc97, 0x0040e036,
+    0x0040e110, 0x0040e2b0, 0x0040e520, 0x0040e910, 0x0040ed50, 0x00413b90, 0x00413c70, 0x00414050, 0x00414330, 0x00414440,
+    0x00414550, 0x00414730, 0x00414a80, 0x00414e00, 0x00415170, 0x004155d0, 0x00415800, 0x00415bd0, 0x00415d20, 0x00415f80,
+    0x00415fe0, 0x00416040, 0x00416440, 0x00416510, 0x004165a0, 0x00416770, 0x00416b70, 0x00416e80, 0x00417100, 0x00417170,
+    0x004171b0, 0x00417200, 0x00417210, 0x00417260, 0x00417270, 0x00417280, 0x00417290, 0x00417320, 0x00417370, 0x00417430,
+    0x00417480, 0x00417540, 0x00417630, 0x00417850, 0x00417870, 0x004178d0, 0x00418230, 0x00418500, 0x004185a6, 0x004186c0,
+    0x00419750, 0x004199d0, 0x00419b50, 0x00419e70, 0x0041a790, 0x0041a7ce, 0x0041a855, 0x0041aabe, 0x0041ab37, 0x0041af60,
+    0x0041b0b9, 0x0041b142, 0x0041b418, 0x0041b4a3, 0x0041b570, 0x0041b7b0, 0x0041bb50, 0x0041bdf0, 0x0041c070, 0x0041c2a0,
+    0x0041c490, 0x0041c770, 0x0041ca00, 0x0041cb90, 0x0041ce30, 0x0041d030, 0x0041d150, 0x0041d1b0, 0x0041d390, 0x0041d4d0,
+    0x0041d510, 0x0041d520, 0x0041d540, 0x0041e420, 0x0041fe80, 0x00420170, 0x00420a80, 0x004212c0, 0x00421400, 0x00421620,
+    0x00421680, 0x00421770, 0x00422f80, 0x00423480, 0x004235c0, 0x00423950, 0x00423cc0, 0x00424130, 0x00424220, 0x00424420,
+    0x00424510, 0x00424540, 0x004253b0, 0x004257b0, 0x004288a0, 0x00428b20, 0x004291c0, 0x0042a260, 0x0042a2f0, 0x0042c770,
+    0x0042c880, 0x0042c8e0, 0x0042c920, 0x0042d030, 0x0042d7e0, 0x0042d9b0, 0x0042dbb0, 0x0042f430, 0x0042f7a0, 0x0042fba0,
+    0x004303e0, 0x004305c0, 0x00431070, 0x00431310, 0x00431570, 0x00431640, 0x004358b0, 0x00435a50, 0x00435ad0, 0x00435c60,
+    0x00435dd0, 0x0043eec0, 0x00440e50, 0x0044bfb0, 0x00452bf0, 0x00456370, 0x004563c0, 0x0046a0f0, 0x0046e290, 0x004855b0,
+    0x00499380, 0x004997f0, 0x00499d20, 0x00499d60, 0x004a5d00, 0x004b0f50, 0x004b11a2, 0x004cdcf0, 0x004cdd20, 0x004cf210,
+    0x004cf3c0, 0x004d3130, 0x004d6f80, 0x004d7190, 0x004d7250, 0x004d7340, 0x004d74a0, 0x004d7530, 0x004e45c0, 0x004e46d0,
+    0x004e47c0, 0x00505cc0, 0x00508f40, 0x005111b0, 0x00512110, 0x00557bd0, 0x0056ff90, 0x0059c4c0, 0x005b1500, 0x005b1750,
+    0x005b35b6, 0x005b39d0, 0x005ca593, 0x005ccc00, 0x005ccc20, 0x005cdb20, 0x005d2420, 0x005d2520, 0x005d4380, 0x00607620,
+    0x0060abb0, 0x0060c620, 0x0060c700, 0x0060c800, 0x0060d6a0, 0x0060dc40, 0x0060de70, 0x00612970, 0x00612af0, 0x00612bb0,
+    0x00612f36, 0x006139b0, 0x00613df0, 0x006146e0, 0x00614b10, 0x006174c0, 0x0061da10, 0x00624a80, 0x00624e10, 0x006250e2,
+    0x006261f0, 0x0062cdc0, 0x006324d0, 0x00639750, 0x00651b10, 0x00652210, 0x006523e0, 0x00652a30, 0x00652b90, 0x00653070,
+    0x0065b670, 0x0065cb60, 0x0065d200, 0x0065d950, 0x006627e0, 0x00664560, 0x00665370, 0x00665c60, 0x006660a0, 0x00666d40,
+    0x006670f0, 0x00673660, 0x00676020, 0x00677780, 0x00678b7e, 0x006790c0, 0x00679400, 0x0067af60, 0x0067d1f0, 0x0067efe0,
+    0x0067f070, 0x0067f104, 0x0067f1d0, 0x0067f260, 0x0067f310, 0x0067f420, 0x0067f670, 0x00682280, 0x00682740, 0x006828b0,
+    0x00683060, 0x006831c0, 0x006832e0, 0x00683680, 0x006836c0, 0x00684cb0, 0x00684ce0, 0x006856c0, 0x006858b0, 0x00685a20,
+    0x00685bc0, 0x0068b260, 0x0068bba0, 0x0068c2e0, 0x0068cdc0, 0x00692630, 0x00694fb0, 0x006950c0, 0x00698b40, 0x0069ba90,
+    0x0069da00, 0x0069dac0, 0x0069e0c0, 0x0069e8c0, 0x0069ea30, 0x006a0150, 0x006a0d30, 0x006a2050, 0x006a2122, 0x006a24d0,
+    0x006a5a60, 0x006a5f00, 0x006a69e0, 0x006a6f10, 0x006a80f0, 0x006a8120, 0x006a8db0, 0x006a8fa0, 0x006a9140, 0x006a93a0,
+    0x006a98b0, 0x006a9c90, 0x006ab240, 0x006ab440, 0x006ac2a0, 0x006ac530, 0x006ac560, 0x006ac6e0, 0x006ac710, 0x006acb00,
+    0x006acb60, 0x006acd10, 0x006ace60, 0x006ad3c0, 0x006ad500, 0x006ad750, 0x006ad870, 0x006add70, 0x006adf40, 0x006ae0a0,
+    0x006ae280, 0x006ae7d0, 0x006ae820, 0x006b0a5d, 0x006b0eb0, 0x006b1000, 0x006b10d0, 0x006b10f0, 0x006b1260, 0x006b2000,
+    0x006b2410, 0x006b2940, 0x006b2fa0, 0x006b5b90, 0x006b5c10, 0x006b5e60, 0x006b5fd0, 0x006b62b0, 0x006b7250, 0x006b7a80,
+    0x006b7cc0, 0x006b7e00, 0x006b84e0, 0x006b8b20, 0x006b8f30, 0x006b99e0, 0x006baf40, 0x006bb790, 0x006bbdc0, 0x006be840,
+    0x006c0f30, 0x006c1100, 0x006c1330, 0x006c2220, 0x006c2990, 0x006c4ac0, 0x006c4b30, 0x006cb2a0, 0x006cb2e0, 0x006cd410,
+    0x006d18d0, 0x006d2b50, 0x006d2e50, 0x006d4840, 0x006d60a0, 0x006d7010, 0x006d7230, 0x006d7df0, 0x006d8b20, 0x006d90e0,
+    0x006da710, 0x006de6bf, 0x006e02f0, 0x006e10cd, 0x006e21f0, 0x006e2570, 0x006e30a0, 0x006e3940, 0x006e69b0, 0x006e6c52,
+    0x006e6dc8, 0x006e6e40, 0x006e8ae0, 0x006ed690, 0x006edda0, 0x006eef60, 0x006ef590, 0x006ef660, 0x006ef69c, 0x006f0090,
+    0x006f4740, 0x006f6260, 0x006f8120, 0x006f8d60, 0x006f9000, 0x006f9400, 0x006f95a0, 0x006f9770, 0x006fa540, 0x006fadc0,
+    0x006fbc10, 0x006fbf42, 0x006fd350, 0x006fd3f0, 0x006fd7c0, 0x006fe2f0, 0x006fe410, 0x006ff2a0, 0x00700060, 0x007009a0,
+    0x00701a93, 0x00703190, 0x00703470, 0x00703950, 0x00705080, 0x00705ee0, 0x007069a0, 0x007078f0, 0x00708250, 0x00708630,
+    0x00708e20, 0x00708eb0, 0x00708f90, 0x00709280, 0x007095c0, 0x00709770, 0x00709a30, 0x00709bc0, 0x00709cb0, 0x00709db0,
+    0x00709e50, 0x0070c5c0, 0x0070d1e0, 0x0070d360, 0x0070f5e0, 0x00710dd0, 0x00710fa0, 0x00712180, 0x00713310, 0x00713440,
+    0x00714770, 0x007151e0, 0x00718fe0, 0x007197d0, 0x00719ad0, 0x0071e9b0, 0x00720fe0, 0x00721310, 0x00722c80, 0x00724790,
+    0x00727430, 0x00728780, 0x0072cff0, 0x0072fd10, 0x007307b0, 0x007308d0, 0x00731e00, 0x00733610, 0x007367d0, 0x00738040,
+    0x00738470, 0x007387d0, 0x0073b06b, 0x0073e72e, 0x0073fc80, 0x00740bc0, 0x00740da0, 0x00740db0, 0x00740df0, 0x00741202,
+    0x00744940, 0x007466d0, 0x00747360, 0x0074777e, 0x00747e10, 0x00748490, 0x00749fd6, 0x0074bae0, 0x0074e9b0, 0x0074f090,
+    0x007507d0, 0x00753c30, 0x00755470, 0x00757ab0, 0x007588a0, 0x00758a70, 0x00758c20, 0x00758d00, 0x00758f90, 0x0075bf00,
+    0x0075d1d0, 0x0075d850, 0x0075d900, 0x0075d9c0, 0x0075ea40, 0x0075f0e0, 0x00763570, 0x007706e0, 0x00770ca0, 0x00771200,
+    0x00771550, 0x00771800, 0x00771d30, 0x00771f60, 0x007729d0, 0x00779320, 0x00779360, 0x00779620, 0x00779900, 0x00779a20,
+    0x00779b40, 0x0077b020, 0x00780560, 0x00780f40, 0x00781b90, 0x00782160, 0x007826d0, 0x00782a60, 0x00782af0, 0x0078b350,
+    0x0078b640, 0x0078bf18, 0x0078ca00, 0x0078dc20, 0x0078dc60, 0x0078dde0, 0x0078dff0, 0x0078e130, 0x0078e190, 0x0078e1f0,
+    0x0078f840, 0x0078ff90, 0x00790af0, 0x007910f0, 0x007911f0, 0x00791380, 0x00791a40, 0x00793970, 0x00794e50, 0x0079f3c0,
+    0x0079fa87, 0x007a0970, 0x007a0f50, 0x007a2220, 0x007a3d30, 0x007a42b0, 0x007a4ba0, 0x007a50ce, 0x007a6680, 0x007a6f12,
+    0x007a7926, 0x007a8350, 0x007a8fd0, 0x007a91cb, 0x007aab70, 0x007ac7e0, 0x007ad860, 0x007adb30, 0x007aded0, 0x007ae1d0,
+    0x007afc20, 0x007b0be0, 0x007b2230, 0x007b8cb0, 0x007b9940, 0x007b9aa0, 0x007b9b50, 0x007b9f60, 0x007bc740, 0x007bf490,
+    0x007bf6c0, 0x007bfa0b, 0x007bfbdf, 0x007c299e, 0x007c3100, 0x007c32c0, 0x007c3a60, 0x007c4180, 0x007c7960, 0x007c7b10,
+    0x007c9d10, 0x007ca7c0, 0x007ca840, 0x007cae60, 0x007cafe0, 0x007cb230, 0x007cb580, 0x007cb6e0, 0x007d2a40, 0x007d2fc0,
+    0x007d4390, 0x007da770, 0x007db700, 0x007db860, 0x007db8d0, 0x007dba30, 0x007dc7b0, 0x007dd3b0, 0x007df600, 0x007df8e0,
+    0x007dfaf0, 0x007e15a0, 0x007e17b0, 0x007e1d50, 0x007e1e70, 0x007e2c90, 0x007e3260, 0x007e33c0, 0x007e9042, 0x007e9080,
+    0x007ea3e0, 0x007eb010, 0x007ebca0, 0x007ebd50, 0x007ec0a0, 0x007ec100, 0x007ec199, 0x007ed72b, 0x007ed8ee, 0x007eeeb0,
+    0x007ef420, 0x007efa50, 0x007f01c0, 0x007f0780, 0x007f0800, 0x007f0df0, 0x007f2800, 0x007f3237, 0x007f5c81, 0x007f68b5,
+    0x007fb250, 0x00800500, 0x00801ee0, 0x008020d0, 0x008024f0, 0x00802980, 0x00802e25, 0x00803327, 0x00803854, 0x00803b1d,
+    0x0080608e, 0x008068f0, 0x00806c20, 0x0080bd20, 0x0080c1c6, 0x0080c810, 0x0080ea80, 0x0080f200, 0x00812d00, 0x00812f00,
+    0x00812f50, 0x00813b30, 0x00813ce0, 0x0081456c, 0x00814980, 0x008151e0, 0x00816250, 0x00817830, 0x0081e250, 0x0081e520,
+    0x0081f8b0, 0x008207a0, 0x00820fd0, 0x008242f0, 0x00824800, 0x00824a70, 0x00825de0, 0x00826ac6, 0x00828180, 0x0082ce40,
+    0x0082d030, 0x0082f1c0, 0x00830950, 0x008318a0, 0x00832850, 0x00834fa0, 0x00837ab0, 0x00837fe0, 0x00838210, 0x00839840,
+    0x008399a0, 0x0083a080, 0x0083c8d0, 0x0083d6e0, 0x00840ce0, 0x00841e20, 0x00842230, 0x00843df0, 0x008453c0, 0x00846ff0,
+    0x008471c0, 0x0084c170, 0x0084c2c0, 0x0084f780, 0x00850480, 0x00851b20, 0x00856650, 0x008569a0, 0x008576c0, 0x00858050,
+    0x0085bfd0, 0x0085bff0, 0x0085c270, 0x0085c590, 0x0085e2f0, 0x0085f0f0, 0x0085fcc0, 0x008607a0, 0x00860960, 0x00860ac0,
+    0x00860ba0, 0x00860e8d, 0x00860f00, 0x00860fe0, 0x008610d0, 0x00861330, 0x00861410, 0x008614f0, 0x00861c0a, 0x00861ea0,
+    0x00861f80, 0x00862060, 0x00862250, 0x00862fe0, 0x008630c0, 0x00863340, 0x00863680, 0x00863be0, 0x00864130, 0x00864210,
+    0x00864300, 0x008646e0, 0x00864c30, 0x00864d80, 0x00865490, 0x008657c0, 0x00866060, 0x00866960, 0x0086ef50, 0x0086f090,
+    0x0086f520, 0x0086f5b0, 0x0086f6e0, 0x0086fab0, 0x0086fc70, 0x0086fca0, 0x0086fd10, 0x0086fd40, 0x0086fdb0, 0x0086ffa0,
+    0x008707b0, 0x00870b40, 0x00872090, 0x00872910, 0x00872980, 0x00872a20, 0x00872b10, 0x00872c60, 0x00872e90, 0x00872ff0,
+    0x008730e0, 0x00873650, 0x00873740, 0x00874120, 0x00874400, 0x008746b0, 0x00874910, 0x0087a320, 0x00896ec0, 0x00897770,
+    0x00897930, 0x00898140, 0x008983e0, 0x00898e00, 0x00899140, 0x008991a0, 0x00899710, 0x00899ef0, 0x0089b280, 0x0089c530,
+    0x0089c650, 0x0089d390, 0x0089d610, 0x0089dab0, 0x0089dc20, 0x0089dc90, 0x0089e020, 0x0089e0b0, 0x0089e300, 0x0089e530,
+    0x0089e8e0, 0x0089f2b0, 0x0089f500, 0x008a8810, 0x008a8970, 0x008a8fc0, 0x008a9440, 0x008a9520, 0x008a96d0, 0x008a9740,
+    0x008aae80, 0x008ab3b0, 0x008ab750, 0x008abac0, 0x008abfe0, 0x008ac0b0, 0x008ac850, 0x008ae040, 0x008afd70, 0x008b0f80,
+    0x008b2740, 0x008b3320, 0x008b3440, 0x008b3580, 0x008b3860, 0x008b4230, 0x008b47c0, 0x008b54a0, 0x008b5aa0, 0x008b5b40,
+    0x008b5cf0, 0x008b6590, 0x008b70c0, 0x008b7240, 0x008b8370, 0x008b84b0, 0x008b8740, 0x008b88e0, 0x008b8980, 0x008b9820,
+    0x008ba1e0, 0x008ba6d0, 0x008ba890, 0x008baa50, 0x008baab0, 0x008bb070, 0x008bb260, 0x008bb340, 0x008bb3b0, 0x008bb4f0,
+    0x008bccf0, 0x008bcdb0, 0x008bda60, 0x008bf3a0, 0x008bf5b0, 0x008bf610, 0x008c1c30, 0x008c2000, 0x008c20d0, 0x008c2130,
+    0x008c3330, 0x008c5910, 0x008caa30, 0x008d2450, 0x008ef990, 0x008efe10, 0x008f2d20, 0x008f30d0, 0x008f4a30, 0x008f5ad0,
+    0x008f7420, 0x008f74c0, 0x008f8cd0, 0x00902cb0, 0x00902d60, 0x0090b150, 0x0090b900, 0x0090f760, 0x00910650, 0x00911120,
+    0x00912560, 0x00916770, 0x0091e650, 0x00923920, 0x009299e4, 0x00929a20, 0x0092aea0, 0x0092cf10, 0x0092cfb0, 0x0092d140,
+    0x0092dc30, 0x0092dd51, 0x0092e050, 0x0092e230, 0x0092e300, 0x0092e560, 0x0092e620, 0x0092eb00, 0x0092ef90, 0x0092ffc0,
+    0x00930160, 0x00930220, 0x009305f0, 0x00930680, 0x00930980, 0x00930a70, 0x00931220, 0x009312f1, 0x0093134d, 0x00937720,
+    0x00937dfc, 0x00937e5a, 0x0093da00, 0x0093e770, 0x0093ea00, 0x0093f1d0, 0x00940d30, 0x009428d0, 0x00942f20, 0x00943190,
+    0x009432f0, 0x00943610, 0x009439d0, 0x00945130, 0x00949bc0, 0x0094d500, 0x009548d0, 0x00954cd0, 0x009555c0, 0x00956110,
+    0x009561e0, 0x009562d0, 0x009563b0, 0x00956780, 0x009568e0, 0x009588a0, 0x00959618, 0x00959720, 0x00959e70, 0x0095b310,
+    0x00960c10, 0x00961b00, 0x00965d30, 0x009666f0, 0x0096ce30, 0x0096f590, 0x0096fc70, 0x009704a0, 0x00971590, 0x00971810,
+    0x009737b0, 0x00973c60, 0x00977cc0, 0x009785d0, 0x0097e3c0, 0x0097fe60, 0x0098b5e0, 0x0098dba0, 0x0098e170, 0x0098e4d0,
+    0x00990cba, 0x00990e42, 0x009922c3, 0x00993a70, 0x00994670, 0x009947b0, 0x009948f0, 0x009956e0, 0x00995e00, 0x00996580,
+    0x009979e0, 0x00997de0, 0x00997e70, 0x00998270, 0x00998880, 0x0099a8e0, 0x0099ac00, 0x0099acc0, 0x0099b182, 0x0099b520,
+    0x009a2990, 0x009a2b30, 0x009a3eb0, 0x009a6140, 0x009a6570, 0x009a6a70, 0x009a6fe0, 0x009a7c90, 0x009a8230, 0x009a9250,
+    0x009ab6d0, 0x009ab970, 0x009acfe0, 0x009ad210, 0x009af620, 0x009b5d20, 0x009b7650, 0x009b9310, 0x009b9380, 0x009b9480,
+    0x009bac40, 0x009bb5d0, 0x009bb840, 0x009bba30, 0x009bd150, 0x009be080, 0x009be750, 0x009bea80, 0x009beba0, 0x009bfa70,
+    0x009c34f0, 0x009c3890, 0x009c3990, 0x009c3ab0, 0x009c63a0, 0x009c6860, 0x009c79a0, 0x009cda19, 0x009cdd58, 0x009ce344,
+    0x009ce3d3, 0x009ce781, 0x009cf000, 0x009cf050, 0x009d8070, 0x009d8096, 0x009d80f8, 0x009d859c, 0x009d9d59, 0x009e2830,
+    0x009e2f20, 0x009e31b0, 0x009e9b50, 0x009f3140, 0x009f3360, 0x009f3540, 0x009f5890, 0x009f9b60, 0x009fa1b0, 0x00a0a720,
+    0x00a0d870, 0x00a0d8e0, 0x00a0f4c0, 0x00a0f4e0, 0x00a0f500, 0x00a0f550, 0x00a0fed0, 0x00a0ff90, 0x00a0ffc0, 0x00a10030,
+    0x00a102e0, 0x00a10350, 0x00a10390, 0x00a10420, 0x00a10480, 0x00a104e0, 0x00a10570, 0x00a105a0, 0x00a10600, 0x00a10760,
+    0x00a10950, 0x00a10d00, 0x00a10dd0, 0x00a10e70, 0x00a10fa0, 0x00a11080, 0x00a11160, 0x00a11210, 0x00a112a0, 0x00a112c0,
+    0x00a11780, 0x00a118d0, 0x00a120f0, 0x00a121b0, 0x00a12240, 0x00a12280, 0x00a122d0, 0x00a12650, 0x00a12720, 0x00a12820,
+    0x00a128f0, 0x00a129a0, 0x00a12c00, 0x00a12d50, 0x00a12ea0, 0x00a13510, 0x00a13750, 0x00a139f0, 0x00a13cd0, 0x00a14050,
+    0x00a140c0, 0x00a14200, 0x00a14250, 0x00a14270, 0x00a143f0, 0x00a14c00, 0x00a14de7, 0x00a15040, 0x00a150d0, 0x00a15770,
+    0x00a157f0, 0x00a159a0, 0x00a159d0, 0x00a16c60, 0x00a16ec0, 0x00a16f50, 0x00a17180, 0x00a171a5, 0x00a172e0, 0x00a178d0,
+    0x00a179c0, 0x00a17cee, 0x00a17ea0, 0x00a17f40, 0x00a18230, 0x00a18300, 0x00a18530, 0x00a18750, 0x00a18a20, 0x00a19180,
+    0x00a19bc0, 0x00a1a730, 0x00a1ad90, 0x00a1ae80, 0x00a1af90, 0x00a1b050, 0x00a1b140, 0x00a1b410, 0x00a1b4a0, 0x00a1b580,
+    0x00a1b8e0, 0x00a1bb10, 0x00a1bd80, 0x00a1dfd0, 0x00a1e8d0, 0x00a1e970, 0x00a1ea20, 0x00a1eed0, 0x00a1f280, 0x00a1fc00,
+    0x00a20240, 0x00a20390, 0x00a205a0, 0x00a20730, 0x00a207d0, 0x00a20940, 0x00a209e0, 0x00a20ab0, 0x00a20fb0, 0x00a230b0,
+    0x00a23160, 0x00a23260, 0x00a24960, 0x00a24a20, 0x00a24a50, 0x00a24ab0, 0x00a24ca0, 0x00a24dd0, 0x00a24e10, 0x00a25770,
+    0x00a266a0, 0x00a26af0, 0x00a26f20, 0x00a26fb0, 0x00a26fe0, 0x00a27980, 0x00a280b0, 0x00a28f60, 0x00a29b10, 0x00a2a990,
+    0x00a2aa60, 0x00a2ab40, 0x00a2ac90, 0x00a2ae60, 0x00a2b5c2, 0x00a2b5c7, 0x00a2b5c8, 0x00a2b5e1, 0x00a2bb10, 0x00a2bd90,
+    0x00a2bfe0, 0x00a523e0, 0x00a52410, 0x00a52540, 0x00a52820, 0x00a55a50, 0x00a55d60, 0x00a55e20, 0x00a55ef0, 0x00a561f0,
+    0x00a56c30, 0x00a5a7a0, 0x00a5e660, 0x00a5f090, 0x00a62e10, 0x00a62f10, 0x00a62f90, 0x00a648b0, 0x00a64a50, 0x00a663c0,
+    0x00a66e30, 0x00a670c0, 0x00a671b0, 0x00a67435, 0x00a67571, 0x00a6758a, 0x00a676fd, 0x00a678d1, 0x00a67bd0, 0x00a68320,
+    0x00a68490, 0x00a68790, 0x00a687f0, 0x00a68a50, 0x00a68b50, 0x00a68b80, 0x00a68c40, 0x00a68c50, 0x00a68cf0, 0x00a69090,
+    0x00a69510, 0x00a69760, 0x00a69b30, 0x00a6c510, 0x00a6c540, 0x00a6c580, 0x00a6c650, 0x00a6dab0, 0x00a6de60, 0x00a6fe70,
+    0x00a714e0, 0x00a722c0, 0x00a7b6a0, 0x00a7b7dc, 0x00a7b7f0, 0x00a7b806, 0x00a7b930, 0x00a7b940, 0x00a7c2c0, 0x00a7c760,
+    0x00a7cba0, 0x00a7d120, 0x00a7da80, 0x00a7fb00, 0x00a80ef0, 0x00a812f0, 0x00a83fd0, 0x00a85710, 0x00a89c90, 0x00a89d70,
+    0x00a8b7d0, 0x00a90f30, 0x00a96800, 0x00a96980, 0x00a96cc0, 0x00a97100, 0x00a973a0, 0x00a97450, 0x00a976e0, 0x00a97730,
+    0x00a9e720, 0x00a9e950, 0x00a9f630, 0x00a9fb80, 0x00a9fde0, 0x00a9ff10, 0x00a9ff90, 0x00aa0050, 0x00aa0490, 0x00aa0640,
+    0x00aa08f0, 0x00aa0990, 0x00aa0c20, 0x00aa0c40, 0x00aa0f40, 0x00aa13a0, 0x00aa13f0, 0x00aa1610, 0x00aa1830, 0x00aa1a40,
+    0x00aa1b10, 0x00aa1c60, 0x00aa2580, 0x00aa27b0, 0x00aa27f6, 0x00aa2850, 0x00aa3270, 0x00aa38a0, 0x00aa40e0, 0x00aa4340,
+    0x00aa44d0, 0x00aa4f20, 0x00aa5250, 0x00aa7670, 0x00aa7e80, 0x00aa93e0, 0x00aa94a0, 0x00aaad10, 0x00aaae20, 0x00aaaf50,
+    0x00aab120, 0x00aaddd0, 0x00aaf6b0, 0x00aaf700, 0x00aaf7e0, 0x00aaf9d0, 0x00aafdb0, 0x00aafed0, 0x00ab00b0, 0x00ab2040,
+    0x00ab2d80, 0x00ab3120, 0x00ab33f0, 0x00abb750, 0x00abd900, 0x00ad3b30, 0x00ad41d0, 0x00ad42e0, 0x00adb9c0, 0x00aef12b,
+    0x00aef15c, 0x00aef5c4, 0x00aef624, 0x00aef638, 0x00aef6ad, 0x00aefe20, 0x00af0210, 0x00af05df, 0x00af05e5, 0x00af05f1,
+    0x00af0770, 0x00af0780, 0x00af0800, 0x00af08b1, 0x00af08bd, 0x00af08c3, 0x00af08c9, 0x00af08ff, 0x00af0905, 0x00af0911,
+    0x00af0917,
+})
+MINSIZE_ATTR_LINE = "__attribute__((minsize))"
+COLD_MINSIZE_DEF = re.compile(
+    r"^(?:void sub_([0-9a-f]{8})[A-Za-z0-9_]*\(CpuState \*restrict s\) \{|"
+    r"static void (?:__attribute__\(\(noinline\)\) )?sub_([0-9a-f]{8})[A-Za-z0-9_]*__p[0-9]+\(CpuState \*restrict s, uint32_t nb\) \{)"
+)
+
+
+def apply_cold_minsize(lift_dir: Path, check_only: bool = False) -> list[Path]:
+    """Tag cold lifted functions (and cold split parts) with
+    __attribute__((minsize)) on their own preceding line. Idempotent."""
+    import os
+    if os.environ.get("ISAAC_COLD_MINSIZE") == "0":
+        print("cold-minsize: skipped (ISAAC_COLD_MINSIZE=0)")
+        return []
+    touched: list[Path] = []
+    total = 0
+    for tu in sorted(lift_dir.glob("lifted_*.c")):
+        txt = _read_tu(tu)
+        lines = txt.splitlines(keepends=True)
+        out: list[str] = []
+        n_tu = 0
+        prev_stripped = ""
+        for line in lines:
+            m = COLD_MINSIZE_DEF.match(line)
+            if m and prev_stripped != MINSIZE_ATTR_LINE:
+                va_hex = m.group(1) or m.group(2)
+                if int(va_hex, 16) not in HOT_LIFTED_VAS:
+                    nl = "\r\n" if line.endswith("\r\n") else "\n"
+                    out.append(MINSIZE_ATTR_LINE + nl)
+                    n_tu += 1
+            out.append(line)
+            prev_stripped = line.rstrip("\r\n")
+        if not n_tu:
+            continue
+        total += n_tu
+        touched.append(tu)
+        if not check_only:
+            _write_tu(tu, "".join(out))
+            _drop_objects(tu)
+    print("cold-minsize: %d cold function(s) %s __attribute__((minsize)) in %d TU(s)"
+          % (total, "to tag" if check_only else "tagged", len(touched)))
+    return touched
+
+
+COLD_IC_SITE = re.compile(r"(?<!\()\brecomp_call_indirect\(s, ")
+
+
+def apply_cold_no_ic(lift_dir: Path, check_only: bool = False) -> list[Path]:
+    """Suppress per-site RECOMP_CALL_IC macro expansion in cold functions by
+    parenthesizing `recomp_call_indirect(s, ...)` -> `(recomp_call_indirect)(s, ...)`.
+    Hot functions (HOT_LIFTED_VAS) keep full monomorphic inline caches; cold
+    functions call the shared `recomp_call_indirect` helper directly, removing
+    ~17.9k cold IC expansions (35.7k unique .bss addresses). Idempotent."""
+    import os
+    if os.environ.get("ISAAC_COLD_NO_IC") == "0":
+        print("cold-no-ic: skipped (ISAAC_COLD_NO_IC=0)")
+        return []
+    touched: list[Path] = []
+    total = 0
+    for tu in sorted(lift_dir.glob("lifted_*.c")):
+        txt = _read_tu(tu)
+        ms = list(DEAD_PEND_DEF.finditer(txt))
+        if not ms:
+            continue
+        out: list[str] = []
+        pos = 0
+        n_tu = 0
+        for idx, m in enumerate(ms):
+            end = ms[idx + 1].start() if idx + 1 < len(ms) else len(txt)
+            out.append(txt[pos:m.start()])
+            seg = txt[m.start():end]
+            va = int(m.group(1)[4:12], 16)
+            if va not in HOT_LIFTED_VAS and "recomp_call_indirect(s, " in seg:
+                seg, k = COLD_IC_SITE.subn("(recomp_call_indirect)(s, ", seg)
+                n_tu += k
+            out.append(seg)
+            pos = end
+        out.append(txt[pos:])
+        if not n_tu:
+            continue
+        total += n_tu
+        touched.append(tu)
+        if not check_only:
+            _write_tu(tu, "".join(out))
+            _drop_objects(tu)
+    print("cold-no-ic: %d cold indirect call site(s) %s IC in %d TU(s)"
+          % (total, "to drop" if check_only else "dropped", len(touched)))
+    return touched
+
+
 # --- round 124 (issue 18): MMX intrinsics at their real width -------------
 # The lifter's by-value CALLOTHER path is uint32_t-shaped: an MMX op with
 # 64-bit operands is emitted as
@@ -2375,6 +3862,9 @@ def main() -> int:
     touched += apply_purge_patches(args.dir, check_only=args.check)
     touched += apply_call_slim(args.dir, check_only=args.check)
     touched += apply_ret_eip(args.dir, check_only=args.check)
+    touched += apply_dead_pending(args.dir, check_only=args.check)
+    touched += apply_cold_minsize(args.dir, check_only=args.check)
+    touched += apply_cold_no_ic(args.dir, check_only=args.check)
     if args.check:
         return 1 if touched else 0
     return 0

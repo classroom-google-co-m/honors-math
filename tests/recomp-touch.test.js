@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTouchInput, stickKeys, twinAction } from '../scripts/recomp/web/touch_input.mjs';
-import { touchMode, overlayShown, barDrawKey, backShown, nearestRow, rowTapConfirms } from '../scripts/recomp/web/touch_controls.mjs';
+import {
+  touchMode, overlayShown, barDrawKey, backShown, nearestRow, rowTapConfirms,
+  LOCK_STICKS_KEY, readLockedPref, computeStickHome, pickStick, stepStick, sticksTagShown,
+  BACK_SCREENS, characterMenuAction, easterEggsRowAt, computeBackRect,
+} from '../scripts/recomp/web/touch_controls.mjs';
+import { MENU } from '../scripts/recomp/web/touch_game.mjs';
 import { tagLayout, TAG_ROOM } from '../scripts/recomp/web/menu_overlay.mjs';
 
 // The native poll drains every queued edge before sampling key state. A down/up
@@ -433,8 +438,8 @@ test('the bar redraws when a cinematic starts or ends, and not otherwise', () =>
 
 test('the corner BACK sticker: menus with somewhere to go back to and no BACK paper of their own', () => {
   const at = (menu, extra = {}) => ({ running: false, cutscene: false, menu, ...extra });
-  // main menu, WHO AM I?, challenges, stats, options, MODS, online
-  for (const screen of [3, 5, 7, 9, 10, 16, 19]) assert.equal(backShown('menu', at(screen), screen), true, `screen ${screen}`);
+  // main menu, WHO AM I?, easter eggs, challenges, stats, options, MODS, online
+  for (const screen of [3, 5, 6, 7, 9, 10, 16, 19]) assert.equal(backShown('menu', at(screen), screen), true, `screen ${screen}`);
   // the title has nowhere to go; the file screen draws its own BACK paper
   for (const screen of [1, 2, -1]) assert.equal(backShown('menu', at(screen), screen), false, `screen ${screen}`);
   assert.equal(backShown('menu', at('edit-file'), 2), true, 'EDIT FILE over the file screen');
@@ -479,4 +484,434 @@ test('the MOD BROWSER note fits its words inside the leaning paper', () => {
   // a long line shrinks the zoom to fit rather than spilling off the paper
   const long = tagLayout(['A MUCH LONGER LINE OF WORDS'], measure, font);
   assert.ok(long.wide * long.zoom <= TAG_ROOM[0] + 1e-9 && long.zoom < 0.8);
+});
+
+test('issue #29: locked joystick preference reads URL override then localStorage safely', () => {
+  const store = (val) => ({ getItem: (k) => (k === LOCK_STICKS_KEY ? val : null) });
+  assert.equal(readLockedPref('', store(null)), false);
+  assert.equal(readLockedPref('', store('1')), true);
+  assert.equal(readLockedPref('', store('0')), false);
+  assert.equal(readLockedPref('?locksticks=1', store('0')), true, 'query ?locksticks=1 overrides stored off');
+  assert.equal(readLockedPref('?locksticks=0', store('1')), false, 'query ?locksticks=0 overrides stored on');
+  const throwing = { getItem() { throw new Error('blocked'); } };
+  assert.equal(readLockedPref('', throwing), false, 'storage errors degrade safely');
+});
+
+test('issue #29: stepStick pins the base in locked mode (zero thumb drift) and follows in floating mode', () => {
+  const bounds = { x0: 60, x1: 780, y0: 60, y1: 330 };
+  // Locked: dragging far past the rim keeps bx/by fixed and clamps knob at full radius
+  const locked = stepStick({ bx: 120, by: 260, cx: 400, cy: 260, radius: 52, locked: true, bounds });
+  assert.equal(locked.bx, 120);
+  assert.equal(locked.by, 260);
+  assert.equal(Math.round(locked.dx), 52);
+  assert.equal(Math.round(locked.dy), 0);
+  assert.equal(locked.nx, 1);
+  assert.equal(locked.ny, 0);
+
+  // Locked: reversing back left of the fixed base immediately aims left without drift
+  const reversed = stepStick({ bx: 120, by: 260, cx: 40, cy: 260, radius: 52, locked: true, bounds });
+  assert.equal(reversed.bx, 120);
+  assert.equal(reversed.by, 260);
+  assert.equal(reversed.nx, -1);
+
+  // Floating: dragging past the rim pulls the base behind the thumb within bounds
+  const floating = stepStick({ bx: 120, by: 260, cx: 400, cy: 260, radius: 52, locked: false, bounds });
+  assert.equal(Math.round(floating.bx), 348, 'base followed to one radius behind cx');
+  assert.equal(floating.by, 260);
+  assert.equal(Math.round(floating.dx), 52);
+});
+
+test('issue #29: computeStickHome places sticks inside safe viewport bounds in landscape and portrait', () => {
+  // Landscape phone (844x390) with notch safe-area insets
+  const lm = computeStickHome('move', { width: 844, height: 390, stageBottom: 390, radius: 52, insetLeft: 44, insetRight: 44, insetBottom: 21 });
+  const lf = computeStickHome('fire', { width: 844, height: 390, stageBottom: 390, radius: 52, insetLeft: 44, insetRight: 44, insetBottom: 21 });
+  assert.ok(lm.x >= 44 + 52 + 16, `move stick clears left safe area (${lm.x})`);
+  assert.ok(lf.x <= 844 - 44 - 52 - 16, `fire stick clears right safe area (${lf.x})`);
+  assert.ok(lm.y + 52 <= 390 - 21, `sticks clear bottom safe area (${lm.y})`);
+  assert.equal(lm.y, lf.y);
+
+  // Portrait phone (390x844) with stage at top 250px
+  const pm = computeStickHome('move', { width: 390, height: 844, stageBottom: 250, barBottom: 320, radius: 52 });
+  const pf = computeStickHome('fire', { width: 390, height: 844, stageBottom: 250, barBottom: 320, radius: 52 });
+  assert.ok(pm.x < 195 && pf.x > 195);
+  assert.ok(pm.y > 320 + 52, 'portrait sticks sit below item bar');
+  assert.ok(pm.y + 52 < 844);
+});
+
+test('issue #29: pickStick never steals the opposite stick in locked mode', () => {
+  assert.equal(pickStick({ cx: 100, width: 800, locked: true, moveBusy: false, fireBusy: false }), 'move');
+  assert.equal(pickStick({ cx: 120, width: 800, locked: true, moveBusy: true, fireBusy: false }), null, 'second left touch does not steal fire stick');
+  assert.equal(pickStick({ cx: 700, width: 800, locked: true, moveBusy: false, fireBusy: true }), null, 'second right touch does not steal move stick');
+  assert.equal(pickStick({ cx: 120, width: 800, locked: false, moveBusy: true, fireBusy: false }), 'fire', 'floating mode keeps fallback behavior');
+});
+
+test('issue #29: sticksTagShown displays LOCK STICKS only on touch Pause or settled Main Options', () => {
+  const base = { enabled: true, ready: true, modalOpen: false, running: false, paused: false, screen: 10, still: true };
+  assert.equal(sticksTagShown(base), true, 'settled Main Menu Options');
+  assert.equal(sticksTagShown({ ...base, still: false }), false, 'wait for Options camera to settle');
+  assert.equal(sticksTagShown({ ...base, screen: 3 }), false, 'not on Main Menu paper');
+  assert.equal(sticksTagShown({ ...base, running: true, paused: true, screen: 3, still: false }), true, 'shown on in-run Pause');
+  assert.equal(sticksTagShown({ ...base, running: true, paused: false }), false, 'hidden during active gameplay');
+  assert.equal(sticksTagShown({ ...base, enabled: false }), false, 'never shown on desktop');
+  assert.equal(sticksTagShown({ ...base, modalOpen: true }), false, 'hidden behind modals');
+});
+
+test('R39 #40: touch_controls skips unchanged frames, caches stageBox getBoundingClientRect, and guards DOM toggles', async () => {
+  const { createTouchControls } = await import('../scripts/recomp/web/touch_controls.mjs');
+  const makeClassList = () => {
+    const s = new Set();
+    let writes = 0;
+    return {
+      get writes() { return writes; },
+      add: (...a) => { for (const x of a) { s.add(x); writes += 1; } },
+      remove: (...a) => { for (const x of a) { s.delete(x); writes += 1; } },
+      contains: (x) => s.has(x),
+      toggle: (x, f) => { writes += 1; const on = f === undefined ? !s.has(x) : !!f; if (on) s.add(x); else s.delete(x); return on; },
+    };
+  };
+  const makeCtx = () => ({ imageSmoothingEnabled: false, clearRect() {}, drawImage() {}, fillRect() {} });
+  const makeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(), id: '', className: '', dataset: {}, style: {}, hidden: false,
+      width: 0, height: 0, value: '',
+      classList: makeClassList(),
+      _listeners: new Map(),
+      setAttribute() {}, remove() {}, append() {}, focus() {}, blur() {},
+      addEventListener(k, fn) { if (!this._listeners.has(k)) this._listeners.set(k, []); this._listeners.get(k).push(fn); },
+      removeEventListener(k, fn) { const l = this._listeners.get(k); if (l) this._listeners.set(k, l.filter((x) => x !== fn)); },
+      getContext: () => makeCtx(),
+      querySelector(sel) {
+        if (sel === '.touch-bar') return barEl;
+        if (sel === '.touch-keys') return keysEl;
+        if (sel === '.touch-back') return backEl;
+        if (sel === '.touch-pad') return padEl;
+        if (sel === '.touch-stick-knob') return makeEl('span');
+        return makeEl('div');
+      },
+      querySelectorAll() { return [moveEl, fireEl]; },
+      set innerHTML(_v) {},
+      contains() { return false; },
+    };
+    return el;
+  };
+  const barEl = makeEl('canvas'), keysEl = makeEl('input'), backEl = makeEl('canvas'), padEl = makeEl('div');
+  const moveEl = makeEl('div'); moveEl.dataset.stick = 'move';
+  const fireEl = makeEl('div'); fireEl.dataset.stick = 'fire';
+  const mainEl = makeEl('main');
+  const stageEl = makeEl('div');
+  let rectCalls = 0;
+  stageEl.getBoundingClientRect = () => { rectCalls += 1; return { left: 0, top: 0, width: 960, height: 540 }; };
+  const docEl = makeEl('html');
+
+  const rafQueue = [];
+  const winListeners = new Map();
+  const prev = {
+    window: globalThis.window, document: globalThis.document, location: globalThis.location,
+    requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    innerWidth: globalThis.innerWidth, innerHeight: globalThis.innerHeight,
+    getComputedStyle: globalThis.getComputedStyle, ResizeObserver: globalThis.ResizeObserver,
+  };
+  let frame = 10;
+  globalThis.innerWidth = 960;
+  globalThis.innerHeight = 540;
+  globalThis.getComputedStyle = () => ({ paddingLeft: '0', paddingRight: '0', paddingBottom: '0' });
+  globalThis.ResizeObserver = undefined;
+  globalThis.location = { search: '?touch=1' };
+  globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.document = {
+    hidden: false, activeElement: null, documentElement: docEl,
+    querySelector: (s) => (s === 'main' ? mainEl : null),
+    getElementById: (id) => (id === 'stage' ? stageEl : null),
+    createElement: (t) => makeEl(t),
+    addEventListener() {}, removeEventListener() {},
+  };
+  globalThis.window = {
+    isaacFrame: frame,
+    matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+    addEventListener(k, fn) { if (!winListeners.has(k)) winListeners.set(k, []); winListeners.get(k).push(fn); },
+    removeEventListener(k, fn) { const l = winListeners.get(k); if (l) winListeners.set(k, l.filter((x) => x !== fn)); },
+  };
+
+  try {
+    let reads = 0;
+    const tc = createTouchControls({
+      readFrame: () => frame,
+      readState: () => {
+        reads += 1;
+        return { ready: true, running: true, transit: false, cinematic: false, cutscene: false, paused: false, menu: 0, twins: false, better: false, frame, blocked: false };
+      },
+      emit: () => {},
+      guest: () => null,
+      readAsset: async () => null,
+    });
+    // Drain initial rAF ticks while frame stays fixed at 10
+    const stepRaf = () => { const fn = rafQueue.shift(); if (fn) fn(16); };
+    stepRaf(); // first tick processes frame 10
+    const readsAfterFirst = reads;
+    const rectAfterFirst = rectCalls;
+    const docWritesAfterFirst = docEl.classList.writes;
+
+    // 5 more rAF ticks on the exact same isaacFrame: zero readState, zero getBoundingClientRect, zero doc classList writes!
+    for (let i = 0; i < 5; i++) stepRaf();
+    assert.equal(reads, readsAfterFirst, 'unchanged isaacFrame skips refresh/readState');
+    assert.equal(rectCalls, rectAfterFirst, 'stageBox is cached with zero per-frame getBoundingClientRect');
+    assert.equal(docEl.classList.writes, docWritesAfterFirst, 'no redundant documentElement.classList toggles');
+
+    // Advance frame: refresh runs once, stageBox STILL stays cached (no getBoundingClientRect!)
+    frame = 11;
+    globalThis.window.isaacFrame = frame;
+    stepRaf();
+    assert.equal(reads, readsAfterFirst + 1, 'new frame triggers refresh once');
+    assert.equal(rectCalls, rectAfterFirst, 'stageBox stays cached across frames');
+    assert.equal(docEl.classList.writes, docWritesAfterFirst, 'unchanged class flags do not touch DOM');
+
+    // Resize invalidates stageBox cache and triggers fresh layout
+    for (const fn of winListeners.get('resize') || []) fn();
+    stepRaf();
+    assert.ok(rectCalls > rectAfterFirst, 'resize invalidates cached stageBox');
+
+    tc.destroy();
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
+});
+
+test('issue #49: Character Select touch hitboxes cover [E] Tainted swap, [Q] Easter Eggs, and [Tab] Seeds without overlap', () => {
+  // Top-left [E] Normal <-> Tainted swap (native gx 24..82, gy 26..74 + thumb padding)
+  assert.deepEqual(characterMenuAction(53, 50), { kind: 'key', key: 'e' });
+  assert.deepEqual(characterMenuAction(24, 26), { kind: 'key', key: 'e' });
+  assert.deepEqual(characterMenuAction(82, 74), { kind: 'key', key: 'e' });
+  assert.deepEqual(characterMenuAction(105, 95), { kind: 'key', key: 'e' });
+  // Must not collide with carousel left arrow (gx >= 120) or bottom-left Back (gy >= 205)
+  assert.deepEqual(characterMenuAction(125, 80), { kind: 'key', key: 'left' });
+  assert.deepEqual(characterMenuAction(50, 230), { kind: 'key', key: 'escape' });
+
+  // Bottom-right [Q] Easter Eggs (native gx 368..444, gy 218..258; widens left to ~332 when xN active)
+  assert.deepEqual(characterMenuAction(406, 238), { kind: 'key', key: 'q' });
+  assert.deepEqual(characterMenuAction(368, 218), { kind: 'key', key: 'q' });
+  assert.deepEqual(characterMenuAction(444, 258), { kind: 'key', key: 'q' });
+  assert.deepEqual(characterMenuAction(335, 238), { kind: 'key', key: 'q' });
+  // Must not collide with Difficulty (gy 112..208) or right carousel (gx 275..350)
+  assert.deepEqual(characterMenuAction(400, 199), { kind: 'difficulty', target: 3 });
+  assert.deepEqual(characterMenuAction(340, 150), { kind: 'key', key: 'right' });
+
+  // Top-right [Tab] Seeds stays intact
+  assert.deepEqual(characterMenuAction(410, 65), { kind: 'seed' });
+  assert.deepEqual(characterMenuAction(345, 35), { kind: 'seed' });
+
+  // Seed Entry open mode still focuses keyboard on paper and cancels outside
+  assert.deepEqual(characterMenuAction(220, 80, true), { kind: 'keyboard' });
+  assert.deepEqual(characterMenuAction(53, 50, true), { kind: 'key', key: 'escape' });
+  assert.deepEqual(characterMenuAction(406, 238, true), { kind: 'key', key: 'escape' });
+
+  // Center confirm
+  assert.deepEqual(characterMenuAction(240, 115), { kind: 'confirm' });
+});
+
+test('issue #49: landscape BACK sticker moves to bottom-left on Character Select to clear [E] swap and stays top-left on Easter Eggs', () => {
+  const box = { x: 94, y: 0, w: 1091, h: 614, s: 1091 / 480 };
+  const charRect = computeBackRect({ sw: 87, sh: 78, box, innerWidth: 1280, portrait: false, screen: MENU.CHARACTER });
+  const eeRect = computeBackRect({ sw: 87, sh: 78, box, innerWidth: 1280, portrait: false, screen: MENU.EASTER_EGGS });
+  const portraitRect = computeBackRect({ sw: 87, sh: 78, box: { x: 0, y: 0, w: 390, h: 219, s: 390 / 480 }, innerWidth: 390, portrait: true, screen: MENU.CHARACTER });
+
+  // Top-left [E] sticker in CSS px is ~[148..280, 59..182]: bottom-left BACK is completely clear of it!
+  assert.ok(charRect.y > 480, `Character Select landscape BACK sits at bottom-left (y=${charRect.y})`);
+  assert.ok(charRect.y + charRect.h <= box.h, 'BACK stays inside stage bounds');
+  assert.ok(eeRect.y < 30, `Easter Eggs landscape BACK stays at top-left (y=${eeRect.y})`);
+  assert.ok(portraitRect.y > 219, 'Portrait BACK stays below the stage');
+  assert.equal(BACK_SCREENS.has(MENU.EASTER_EGGS), true, 'MENU.EASTER_EGGS is in BACK_SCREENS');
+});
+
+test('issue #49: easterEggsRowAt selects visible rows across category gaps and ignores off-screen rows', () => {
+  const rows = [
+    { index: 0, kind: 2, y: 75 },   // Confirm
+    { index: 1, kind: 1, y: 95 },   // Deselect all
+    { index: 3, kind: 3, y: 120 },  // Glowing tears (after spacer 2)
+    { index: 4, kind: 3, y: 135 },  // Extra Gore
+    { index: 6, kind: 3, y: 157 },  // Cathode rays! (after spacer 5)
+    { index: 9, kind: 3, y: 270 },  // Scrolled below paper
+  ];
+  assert.equal(easterEggsRowAt(rows, 75)?.index, 0);
+  assert.equal(easterEggsRowAt(rows, 96)?.index, 1);
+  assert.equal(easterEggsRowAt(rows, 118)?.index, 3);
+  assert.equal(easterEggsRowAt(rows, 136)?.index, 4);
+  assert.equal(easterEggsRowAt(rows, 158)?.index, 6);
+  assert.equal(easterEggsRowAt(rows, 268), null, 'off-paper rows are not hittable');
+  assert.equal(easterEggsRowAt(rows, 45), null, 'header gap above Confirm picks nothing');
+});
+
+test('issue #49: createTouchControls routes Character Select [E]/[Q]/[Tab] taps and Easter Eggs row walk + toggle + BACK', async () => {
+  const { createTouchControls } = await import('../scripts/recomp/web/touch_controls.mjs');
+  const makeClassList = () => {
+    const s = new Set();
+    return { add: (...a) => a.forEach((x) => s.add(x)), remove: (...a) => a.forEach((x) => s.delete(x)), contains: (x) => s.has(x),
+      toggle: (x, f) => { const on = f === undefined ? !s.has(x) : !!f; if (on) s.add(x); else s.delete(x); return on; } };
+  };
+  const makeCtx = () => ({ imageSmoothingEnabled: false, clearRect() {}, drawImage() {}, fillRect() {} });
+  const makeEl = (tag) => ({
+    tagName: tag.toUpperCase(), id: '', className: '', dataset: {}, style: {}, hidden: false,
+    width: 0, height: 0, value: '', classList: makeClassList(), _listeners: new Map(),
+    setAttribute() {}, remove() {}, append() {}, focus() { focused = this; }, blur() { if (focused === this) focused = null; },
+    setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture: () => false,
+    addEventListener(k, fn) { if (!this._listeners.has(k)) this._listeners.set(k, []); this._listeners.get(k).push(fn); },
+    removeEventListener(k, fn) { const l = this._listeners.get(k); if (l) this._listeners.set(k, l.filter((x) => x !== fn)); },
+    dispatch(k, ev) { for (const fn of this._listeners.get(k) || []) fn(ev); },
+    getContext: () => makeCtx(),
+    querySelector(sel) {
+      if (sel === '.touch-bar') return barEl;
+      if (sel === '.touch-keys') return keysEl;
+      if (sel === '.touch-back') return backEl;
+      if (sel === '.touch-pad') return padEl;
+      if (sel === '.touch-stick-knob') return makeEl('span');
+      return makeEl('div');
+    },
+    querySelectorAll() { return [moveEl, fireEl]; },
+    set innerHTML(_v) {},
+    contains() { return false; },
+  });
+  let focused = null;
+  const barEl = makeEl('canvas'), keysEl = makeEl('input'), backEl = makeEl('canvas'), padEl = makeEl('div');
+  const moveEl = makeEl('div'); moveEl.dataset.stick = 'move';
+  const fireEl = makeEl('div'); fireEl.dataset.stick = 'fire';
+  let rootEl = null;
+  const mainEl = makeEl('main');
+  mainEl.append = (el) => { rootEl = el; };
+  const stageEl = makeEl('div');
+  // 1280x720 landscape (s = 1280/480 = 2.667, so 16*s = 42.7 >= FINGER -> single tap walks + confirms)
+  stageEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1280, height: 720 });
+  const docEl = makeEl('html');
+
+  // Guest memory fixture for Character Select (5) and Easter Eggs (6)
+  const mem = new Map();
+  const putU32 = (va, v) => { for (let i = 0; i < 4; i++) mem.set((va + i) >>> 0, (v >>> (8 * i)) & 0xff); };
+  const putF32 = (va, v) => { const dv = new DataView(new ArrayBuffer(4)); dv.setFloat32(0, v, true); putU32(va, dv.getUint32(0, true)); };
+  const G = {
+    u8: (va) => mem.get(va >>> 0) || 0,
+    u32: (va) => ((G.u8(va) | (G.u8(va + 1) << 8) | (G.u8(va + 2) << 16) | (G.u8(va + 3) << 24)) >>> 0),
+  };
+  const menuPtr = 0x800000, eeVec = 0x900000;
+  putU32(0x00c72a20, menuPtr);
+  putU32(menuPtr + 0x40, MENU.CHARACTER);
+  putF32(menuPtr + 0x48, -810);
+  // Easter Eggs entries: 0=Confirm(y=0), 1=Deselect(y=20), 2=Spacer, 3=ExtraGore(y=45)
+  putF32(menuPtr + 0x251c + 0x18, 1350);
+  putU32(menuPtr + 0x251c + 0x160, eeVec);
+  putU32(menuPtr + 0x251c + 0x164, eeVec + 4 * 0x28);
+  const entries = [[2, 0], [1, 20], [0, 35], [3, 45]];
+  entries.forEach(([kind, y], i) => { putU32(eeVec + i * 0x28, kind); putF32(eeVec + i * 0x28 + 8, y); });
+  putU32(menuPtr + 0x251c + 0x0c, 0);
+
+  const rafQueue = [];
+  const prev = {
+    window: globalThis.window, document: globalThis.document, location: globalThis.location,
+    requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    innerWidth: globalThis.innerWidth, innerHeight: globalThis.innerHeight,
+    getComputedStyle: globalThis.getComputedStyle, ResizeObserver: globalThis.ResizeObserver,
+    history: globalThis.history,
+  };
+  let frame = 100;
+  const emitted = [];
+  globalThis.innerWidth = 1280; globalThis.innerHeight = 720;
+  globalThis.getComputedStyle = () => ({ paddingLeft: '0', paddingRight: '0', paddingBottom: '0' });
+  globalThis.ResizeObserver = undefined;
+  globalThis.location = { search: '?touch=1' };
+  globalThis.history = { pushState() {} };
+  globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.document = {
+    hidden: false, get activeElement() { return focused; }, documentElement: docEl,
+    querySelector: (s) => (s === 'main' ? mainEl : null),
+    getElementById: (id) => (id === 'stage' ? stageEl : null),
+    createElement: (t) => makeEl(t),
+    addEventListener() {}, removeEventListener() {},
+  };
+  globalThis.window = {
+    isaacFrame: frame,
+    matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {}, removeEventListener() {},
+  };
+
+  const step = (n = 1) => {
+    for (let i = 0; i < n; i++) {
+      frame += 1;
+      globalThis.window.isaacFrame = frame;
+      const fn = rafQueue.shift();
+      if (fn) fn(frame * 16);
+    }
+  };
+  const tapGame = (gx, gy, pid = 1) => {
+    const s = 1280 / 480;
+    const ev = { button: 0, pointerId: pid, clientX: gx * s, clientY: gy * s, pointerType: 'touch', preventDefault() {}, stopPropagation() {} };
+    rootEl.dispatch('pointerdown', ev);
+    rootEl.dispatch('pointerup', ev);
+  };
+
+  try {
+    const tc = createTouchControls({
+      readFrame: () => frame,
+      readState: () => ({ ready: true, running: false, transit: false, cinematic: false, cutscene: false, paused: false, menu: G.u32(menuPtr + 0x40), twins: false, better: false, frame, blocked: false }),
+      emit: (key, down) => {
+        emitted.push([key, down]);
+        // Simulate native Easter Eggs cursor stepping (skipping spacer row 2)
+        if (down && G.u32(menuPtr + 0x40) === MENU.EASTER_EGGS) {
+          let c = G.u32(menuPtr + 0x251c + 0x0c);
+          if (key === 'down') { c = (c + 1) % 4; if (c === 2) c = 3; putU32(menuPtr + 0x251c + 0x0c, c); }
+          if (key === 'up') { c = (c + 3) % 4; if (c === 2) c = 1; putU32(menuPtr + 0x251c + 0x0c, c); }
+        }
+      },
+      guest: () => G,
+      readAsset: async () => null,
+    });
+    // Settle viewY on Character Select
+    step(3);
+    // 1. Tap top-left [E] Tainted swap
+    tapGame(53, 50, 1);
+    step(4);
+    assert.ok(emitted.some(([k, d]) => k === 'e' && d), 'top-left tap on Character Select emits e');
+
+    // 2. Tap bottom-right [Q] Easter Eggs
+    emitted.length = 0;
+    tapGame(406, 238, 2);
+    step(4);
+    assert.ok(emitted.some(([k, d]) => k === 'q' && d), 'bottom-right tap on Character Select emits q');
+
+    // 3. Tap top-right [Tab] Seeds
+    emitted.length = 0;
+    tapGame(410, 65, 3);
+    step(4);
+    assert.ok(emitted.some(([k, d]) => k === 'tab' && d), 'top-right tap on Character Select emits tab');
+    assert.equal(focused, keysEl, 'Seeds tap summons soft keyboard');
+
+    // 4. Switch to MENU.EASTER_EGGS = 6, settle camera & wait past shownAt+32, tap Extra Gore (index 3, gy = 75 + 45 = 120)
+    emitted.length = 0;
+    putU32(menuPtr + 0x40, MENU.EASTER_EGGS);
+    putF32(menuPtr + 0x48, -1350);
+    step(36);
+    tapGame(220, 120, 4);
+    step(40);
+    assert.equal(G.u32(menuPtr + 0x251c + 0x0c), 3, 'walked cursor to Easter Egg row 3 (skipping spacer 2)');
+    assert.ok(emitted.some(([k, d]) => k === 'down' && d), 'emitted down steps during walk');
+    assert.ok(emitted.some(([k, d]) => k === 'enter' && d), 'confirmed/toggled target Easter Egg row');
+
+    // 5. Two-finger tap on Easter Eggs sends Escape (Back)
+    emitted.length = 0;
+    const s = 1280 / 480;
+    rootEl.dispatch('pointerdown', { button: 0, pointerId: 10, clientX: 200 * s, clientY: 150 * s, preventDefault() {}, stopPropagation() {} });
+    rootEl.dispatch('pointerdown', { button: 0, pointerId: 11, clientX: 240 * s, clientY: 150 * s, preventDefault() {}, stopPropagation() {} });
+    rootEl.dispatch('pointerup', { button: 0, pointerId: 11, clientX: 240 * s, clientY: 150 * s, preventDefault() {}, stopPropagation() {} });
+    rootEl.dispatch('pointerup', { button: 0, pointerId: 10, clientX: 200 * s, clientY: 150 * s, preventDefault() {}, stopPropagation() {} });
+    step(4);
+    assert.ok(emitted.some(([k, d]) => k === 'escape' && d), 'two-finger back on Easter Eggs emits escape');
+
+    tc.destroy();
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
 });

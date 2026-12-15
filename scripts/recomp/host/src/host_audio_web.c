@@ -120,6 +120,11 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       node.buffer = e.ab;
       node.playbackRate.value = s.rate;
       node.connect(s.gain);
+      node.onended = function () {
+        node.onended = null;
+        try { node.disconnect(); } catch (x) {}
+        if (e.node === node) e.node = null;
+      };
       var off = offset > 0 && offset < e.ab.duration ? offset : 0;
       node.start(at, off);
       e.node = node; e.at = at; e.dur = (e.ab.duration - off) / s.rate;
@@ -134,8 +139,13 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
       for (var i = 0; i < s.entries.length; i++) {
         var e = s.entries[i];
         if (!e.node) continue;
-        if (e.at > now) { try { e.node.stop(); } catch (x) {} e.node = null; e.done = true; n++; }
-        else if (e.at + e.dur > end) end = e.at + e.dur;
+        if (e.at > now) {
+          var tn = e.node;
+          e.node = null; e.done = true; n++;
+          tn.onended = null;
+          try { tn.stop(); } catch (x) {}
+          try { tn.disconnect(); } catch (x) {}
+        } else if (e.at + e.dur > end) end = e.at + e.dur;
       }
       s.next = end;
       A.trimmed += n;
@@ -144,10 +154,20 @@ EM_JS(void, isaac_audio_js_init, (int trace, double max_lead), {
     /* silence a source: every live node, the chain's clock */
     A.silence = function (s) {
       var n = 0;
-      if (s.node) { try { s.node.stop(); } catch (x) {} s.node = null; n++; }
+      if (s.node) {
+        var sn = s.node; s.node = null; n++;
+        sn.onended = null;
+        try { sn.stop(); } catch (x) {}
+        try { sn.disconnect(); } catch (x) {}
+      }
       for (var i = 0; i < s.entries.length; i++) {
         var e = s.entries[i];
-        if (e.node) { try { e.node.stop(); } catch (x) {} e.node = null; n++; }
+        if (e.node) {
+          var en = e.node; e.node = null; n++;
+          en.onended = null;
+          try { en.stop(); } catch (x) {}
+          try { en.disconnect(); } catch (x) {}
+        }
       }
       s.playing = false;
       s.next = 0;
@@ -196,6 +216,31 @@ EM_JS(void, isaac_audio_js_buffer, (uint32_t id, const uint8_t *pcm, uint32_t by
       } else {
         for (var j = 0; j < frames; j++) out[j] = (HEAPU8[pcm + j * channels + c] - 128) / 128;
       }
+    }
+    A.buffers.set(id, ab);
+  } catch (e) { /* audio must never trap into the guest */ }
+});
+
+/* Bulk float32 upload: C deinterleaves + scales guest PCM with Wasm SIMD128
+ * into planar float32 scratch channels so JS avoids per-sample loops and
+ * hands AudioBuffer.copyToChannel() (or getChannelData().set()) direct views. */
+EM_JS(void, isaac_audio_js_buffer_f32, (uint32_t id, const float *ch0, const float *ch1,
+                                        uint32_t frames, int channels, int freq), {
+  try {
+    var A = Module.isaacAudio;
+    if (!A || !A.ensureContext() || !frames || !freq) return;
+    var ab = A.ctx.createBuffer(channels, frames, freq);
+    var f32 = (typeof HEAPF32 !== "undefined") ? HEAPF32
+      : new Float32Array(HEAPU8.buffer, 0, HEAPU8.byteLength >>> 2);
+    var p0 = ch0 >>> 2;
+    var s0 = f32.subarray(p0, p0 + frames);
+    if (ab.copyToChannel) ab.copyToChannel(s0, 0);
+    else ab.getChannelData(0).set(s0);
+    if (channels > 1 && ch1) {
+      var p1 = ch1 >>> 2;
+      var s1 = f32.subarray(p1, p1 + frames);
+      if (ab.copyToChannel) ab.copyToChannel(s1, 1);
+      else ab.getChannelData(1).set(s1);
     }
     A.buffers.set(id, ab);
   } catch (e) { /* audio must never trap into the guest */ }
@@ -260,6 +305,11 @@ EM_JS(void, isaac_audio_js_play, (uint32_t src, uint32_t buffer, float gain, flo
     node.loop = !!looping;
     node.playbackRate.value = s.rate;
     node.connect(s.gain);
+    node.onended = function () {
+      node.onended = null;
+      try { node.disconnect(); } catch (x) {}
+      if (s.node === node) s.node = null;
+    };
     node.start(0, offset_sec > 0 ? offset_sec : 0);
     s.node = node;
     A.played++;
@@ -358,10 +408,53 @@ static void web_init(void) {
     isaac_audio_js_init(isaac_audio_trace_on(), lead);
 }
 
+/* Reusable planar float32 scratch capped at 512 KiB (covers 64/128 KiB music
+ * stream chunks with zero malloc churn without pinning memory for huge SFX). */
+#define ISAAC_AUDIO_F32_REUSE_FLOATS 131072u
+static float *g_pcm_f32;
+static uint32_t g_pcm_f32_cap;
+
 void isaac_audio_backend_buffer(uint32_t id, const void *pcm, uint32_t bytes,
                                 int channels, int bits, int freq) {
     web_init();
-    isaac_audio_js_buffer(id, (const uint8_t *)pcm, bytes, channels, bits, freq);
+    if (!pcm || !bytes || freq <= 0 || (channels != 1 && channels != 2) || (bits != 8 && bits != 16)) {
+        isaac_audio_js_buffer(id, (const uint8_t *)pcm, bytes, channels, bits, freq);
+        return;
+    }
+    uint32_t frame_bytes = (uint32_t)channels * (uint32_t)(bits >> 3);
+    uint32_t frames = bytes / frame_bytes;
+    if (!frames) return;
+    uint64_t need64 = (uint64_t)frames * (uint64_t)(uint32_t)channels;
+    if (need64 > 0x08000000ull) {
+        isaac_audio_js_buffer(id, (const uint8_t *)pcm, bytes, channels, bits, freq);
+        return;
+    }
+    uint32_t need = (uint32_t)need64;
+    float *buf = NULL;
+    int temp_alloc = 0;
+    if (need <= ISAAC_AUDIO_F32_REUSE_FLOATS) {
+        if (need > g_pcm_f32_cap) {
+            uint32_t nc = g_pcm_f32_cap ? g_pcm_f32_cap : 32768u;
+            while (nc < need && nc < ISAAC_AUDIO_F32_REUSE_FLOATS) nc <<= 1;
+            if (nc > ISAAC_AUDIO_F32_REUSE_FLOATS) nc = ISAAC_AUDIO_F32_REUSE_FLOATS;
+            if (nc < need) nc = need;
+            float *p = (float *)realloc(g_pcm_f32, (size_t)nc * sizeof(float));
+            if (p) { g_pcm_f32 = p; g_pcm_f32_cap = nc; }
+        }
+        buf = (need <= g_pcm_f32_cap) ? g_pcm_f32 : NULL;
+    } else {
+        buf = (float *)malloc((size_t)need * sizeof(float));
+        temp_alloc = (buf != NULL);
+    }
+    if (!buf) {
+        isaac_audio_js_buffer(id, (const uint8_t *)pcm, bytes, channels, bits, freq);
+        return;
+    }
+    float *ch0 = buf;
+    float *ch1 = (channels == 2) ? (buf + frames) : NULL;
+    isaac_audio_pcm_to_f32((const uint8_t *)pcm, frames, channels, bits, ch0, ch1);
+    isaac_audio_js_buffer_f32(id, ch0, ch1, frames, channels, freq);
+    if (temp_alloc) free(buf);
 }
 
 void isaac_audio_backend_play(uint32_t src, uint32_t buffer, float gain, float pitch,

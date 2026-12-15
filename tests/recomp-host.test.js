@@ -101,8 +101,24 @@ test('memory image: identity addressing, measured size', (t) => {
   assert.equal(m.imageBase, 0x00400000);
   assert.equal(m.sizeOfImage, 9428992);
   assert.match(m.addressingModel, /identity/i);
-  // .reloc is dead weight once mapped at the preferred base.
+  // .reloc and .rsrc are dead weight (identity mapped at preferred base; Win32 resource APIs stubbed).
   assert.ok(m.droppedSections.includes('.reloc'));
+  assert.ok(m.droppedSections.includes('.rsrc'));
+  // Release 34: unread .text machine code and .rdata PE loader tail (EXPORT+IMPORT) are stripped,
+  // while keeping all switch jump/index tables, EH thunks, adjustor thunks, and host_lua.c patterns.
+  assert.equal(m.textStripped, true);
+  assert.ok(m.textKeepSummary.groups.jtab.spans === 590 && m.textKeepSummary.groups.jtab.bytes === 30004,
+    'all 590 4-byte switch jump tables preserved');
+  assert.ok(m.textKeepSummary.groups.idxtab.spans >= 260 && m.textKeepSummary.groups.idxtab.bytes >= 18000,
+    'all 1-byte switch index tables preserved');
+  assert.ok(m.textKeepSummary.groups.eh_thunks.spans >= 1800, 'all MSVC __ehhandler thunks preserved');
+  assert.ok(m.textKeepSummary.groups.adjustor_thunks.spans >= 19, 'all .reloc adjustor/jmp thunks preserved');
+  assert.ok(m.textKeepSummary.groups.lua_gc_template_key.spans >= 60, 'host_lua.c gc_template_key carved out');
+  assert.ok(m.textKeepSummary.groups.lua_gc_trivial_dtor.spans >= 20, 'host_lua.c gc_trivial_dtor carved out');
+  assert.ok(m.textKeepSummary.groups.lua_lb_pe_match.spans >= 40, 'host_lua.c lb_pe_match fingerprints carved out');
+  assert.ok(m.rdataLoaderStripped.bytes >= 130000, 'PE EXPORT+IMPORT metadata zeroed in .rdata');
+  assert.ok(m.variants.segmented.raw < 1_500_000 && m.variants.segmented.gzip < 500_000,
+    `stripped isaac.segs.bin stays compact (raw=${m.variants.segmented.raw}, gzip=${m.variants.segmented.gzip})`);
   // The wasm memory must be able to hold the whole image.
   assert.ok(m.minimumWasmMemoryBytes >= m.imageBase + m.sizeOfImage);
   // Shipping form must actually be smaller than the raw image.
@@ -820,4 +836,85 @@ test('round 48: an index block identical to the last upload is drawn from its ri
   assert.ok(c.includes('iat = g_idx_at; ++g_idx_reuse;'), 'the draw reuses the offset');
   assert.ok(/glBufferData\(target, \(GLsizeiptr\)r->cap, 0, GL_STREAM_DRAW\);\s*r->head = 0; \+\+r->gen;/.test(c), 'grow and wrap bump the generation');
   assert.ok(c.includes('%u identical index blocks reused'), 'the census');
+});
+
+test('Release 35/39 selftest proves compacted 112 MiB layout, dynamic FS growth, low-RAM tiers, and mobile render gate', (t) => {
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r39 memory map: 96 MiB guest arena, compacted 112 MiB host base/);
+  assert.match(out, /r39 heap overflow: 16 MiB desktop\/LOW_RAM=1, 8 MiB under ISAAC_LOW_RAM=2/);
+  assert.match(out, /r39 img_keep: 64 MiB desktop, 16 MiB LOW_RAM=1, 8 MiB LOW_RAM=2/);
+  assert.match(out, /r39 fs_win_slots: 32 desktop, 8 LOW_RAM=1, 4 LOW_RAM=2/);
+  assert.match(out, /r39 render-gate: desktop\/fast-LOW_RAM=1 keep 60 FPS; slow-LOW_RAM=1 and LOW_RAM=2 lock 30 FPS/);
+  assert.match(out, /r35 dynamic g_fs: grows cleanly past 1024 slots/);
+  assert.match(out, /r35 fs_win_slots: 2-slot LRU cap evicts window 0/);
+  assert.equal(b.run.failures, 0);
+});
+
+test('Release 36 (#37): overflow-VA range helpers guard all guest memory shims and fastpaths', (t) => {
+  const hdr = readFileSync(join(src, 'include', 'isaac_host.h'), 'utf8');
+  assert.match(hdr, /isaac_guest_region_end\(uint32_t va\)/);
+  assert.match(hdr, /isaac_is_guest_range\(uint32_t va, uint32_t len\)/);
+  const fp = readFileSync(join(src, 'src', 'host_fastpath.c'), 'utf8');
+  assert.match(fp, /isaac_guest_region_end\(va\)/, 'uniform_string_room must bound by guest region end, not ISAAC_GUEST_LIMIT_VA');
+  assert.match(fp, /isaac_is_guest_range\(va, len\)/);
+  const crt = readFileSync(join(src, 'src', 'host_shims_crtstartup.c'), 'utf8');
+  assert.match(crt, /isaac_is_guest_range\(dst, n\)/);
+  const fwd = readFileSync(join(src, 'src', 'host_shims_forward.c'), 'utf8');
+  assert.match(fwd, /isaac_is_guest_range\(p, n\)/);
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r36 overflow-va: isaac_guest_region_end returns exact region end/);
+  assert.match(out, /r36 overflow-va: isaac_is_guest_range rejects cross-region/);
+  assert.match(out, /r36 overflow-va: memset\/memcpy refuse cross-region arena->overflow spans safely/);
+  assert.equal(b.run.failures, 0);
+});
+
+test('Release 37 (#28): native real-EntityPlayer co-op auto-spawn is wired, exported, and verified by selftest', (t) => {
+  const xi = readFileSync(join(src, 'src', 'host_shims_xinput.c'), 'utf8');
+  assert.match(xi, /isaac_coop_queue_spawn\(/);
+  assert.match(xi, /isaac_coop_slot_active\(/);
+  assert.match(xi, /isaac_coop_in_run\(/);
+  assert.match(xi, /isaac_coop_drain_spawns\(/);
+  const bb = readFileSync(join(root, 'scripts', 'recomp', 'lift', 'build_boot.py'), 'utf8');
+  assert.match(bb, /"_isaac_coop_queue_spawn"/);
+  assert.match(bb, /"_isaac_coop_slot_active"/);
+  assert.match(bb, /"_isaac_coop_in_run"/);
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r37 coop spawn: drain invokes SpawnCoopPlayer->SetControllerIndex->AssignPlayerHUDs->PostSpawn/);
+  assert.match(out, /r37 coop spawn: skips duplicate spawn when slot already owns a live EntityPlayer/);
+  assert.equal(b.run.failures, 0);
+});
+
+test('Release 38 (#28): save-file character unlocks and direct lobby StartNewGame are exported and verified', (t) => {
+  const xi = readFileSync(join(src, 'src', 'host_shims_xinput.c'), 'utf8');
+  assert.match(xi, /isaac_coop_char_unlocked\(/);
+  assert.match(xi, /isaac_coop_start_run\(/);
+  const bb = readFileSync(join(root, 'scripts', 'recomp', 'lift', 'build_boot.py'), 'utf8');
+  assert.match(bb, /"_isaac_coop_char_unlocked"/);
+  assert.match(bb, /"_isaac_coop_start_run"/);
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r38 coop unlocks: fresh save locks Cain\/Azazel and refuses locked spawn/);
+  assert.match(out, /r38 coop start_run: clears ONLINE_SCREEN and invokes Seeds::copy->Manager::StartNewGame/);
+  assert.equal(b.run.failures, 0);
+});
+
+test('Release 40 (#43/#45): longjmp restores exact post-ret ESP and coop drain clears Manager+0x4a91c', (t) => {
+  const crt = readFileSync(join(src, 'src', 'host_shims_crtstartup.c'), 'utf8');
+  assert.match(crt, /cpu->ESP = esp;/, 'longjmp must restore exact saved post-ret ESP (no esp - 4u shift)');
+  assert.doesNotMatch(crt, /cpu->ESP = esp - 4u;/, 'forged esp - 4u shifts callee-saved pops by 1 slot');
+  const xi = readFileSync(join(src, 'src', 'host_shims_xinput.c'), 'utf8');
+  assert.match(xi, /COOP_ONLINE_MOD_OFF\s+0x4a91cu/);
+  if (!has('build-selftest.json')) return t.skip('run build_selftest.py');
+  const b = readJson(join(host, 'build-selftest.json'));
+  const out = b.run.output.join('\n');
+  assert.match(out, /r40 #43: coop drain clears Manager\+0x4a91c online-mod gate \(4 -> 0\)/);
+  assert.match(out, /r40 #45: longjmp restores exact post-ret ESP without -4 shift or stack clobber/);
+  assert.equal(b.run.failures, 0);
 });

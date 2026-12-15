@@ -12,9 +12,9 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createPackStore, createPackedMods, packedIndex, packsOnlyOf, parseIndex, packBase, isPacked, namedRight,
-         seedMods, smallDevice, NEEDS_COMPUTER, PACK_CACHE, SEED_BUDGET,
-         createPackDownloader, packedWords } from '../scripts/recomp/web/mods.mjs';
+import { createPackStore, createPackedMods, packedBudget, packedIndex, packsOnlyOf, parseIndex, packBase, isPacked, namedRight,
+         seedMods, smallDevice, NEEDS_COMPUTER, PACK_CACHE, SEED_BUDGET, decodeAudioWav,
+         createPackDownloader, packedWords, jsdelivrFallbacks, fetchMod, fetchCatalogueList } from '../scripts/recomp/web/mods.mjs';
 import { deflateRawSync } from 'node:zlib';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -293,12 +293,14 @@ test('round 107: the seed budget counts the mods that are seeded, and a packed o
 
 test('round 107: the page routes a packed mod\'s reads, and only those, to the pack reader', () => {
   const b = src('boot_web.mjs');
-  assert.ok(b.includes("cfg.isaacLazyRanged = (src) => packedMods.owns(src);"), 'the engine is told which files are read in place');
+  assert.ok(b.includes("cfg.isaacLazyRanged = (src) => modLazyFiles.has(src) || !!(packedMods && packedMods.owns(src));"), 'the engine is told which files are read in place');
   assert.ok(b.includes('if (packedMods && packedMods.owns(src)) {'), 'reads of them go to the pack reader');
   assert.ok(/stageOk\('register packed mods'/.test(b) && b.indexOf("stageOk('register packed mods'") > b.indexOf("stageOk('seed mods'"), 'registered after the seeded mods');
-  assert.ok(b.includes('if (n === READER_CLEAR_FRAME && packedMods) packedMods.release();'), 'the eager lane is let go once the boot is over');
-  // a failed read says it the way the error panel listens for (play.mjs)
-  assert.ok(b.includes('(e) => failRead(src, off, len, e.message)'));
+  assert.ok(b.includes('if (n === READER_CLEAR_FRAME && packedMods)') && b.includes('packedMods.unpin();'), 'the eager lane is unpinned once the boot is over without wiping decoded files');
+  assert.ok(b.includes('packedBudget()') && b.includes('packedMods.warm('), 'desktop budgets and background cache warming are wired');
+  // a non-offline failed read says it the way the error panel listens for (play.mjs),
+  // while an offline/uncached packed-mod read skips non-fatally (Issue #42)
+  assert.ok(b.includes('failRead(src, off, len,') && b.includes('[mods] offline: skipped uncached mod file ${src}'));
   assert.ok(/lazy \(read\|pread\) FAILED/.test(src('play.mjs')));
 });
 
@@ -691,4 +693,393 @@ test('round 108: the page shares one pack store and starts the background downlo
   assert.equal(packedWords(435 << 20, 435 << 20, 'complete').long, 'ALL 435 MB DOWNLOADED');
   assert.equal(packedWords(435 << 20, 435 << 20, 'complete').short, 'INSTALLED');
   assert.match(packedWords(1, 2, 'paused').long, /PAUSED$/);
+});
+
+test('mods.mjs perf: lua() bypasses decoded LRU, held() tracks O(1) bytes, and streamed avoids Blob/Response leak', async () => {
+  const m = src('mods.mjs');
+  assert.ok(!m.includes('new Response(\n  new Blob([bytes]).stream()'), 'streamed avoids Chromium Blob/Response native leak');
+  assert.ok(m.includes('drainReadable(ds.readable)'), 'streamed drains DecompressionStream directly');
+
+  // Build an index with 32 deflated Lua files + 1 deflated asset in a single pack
+  const chunks = [Buffer.from('IMPK\x01\x00\x00\x00')];
+  const entries = [];
+  let off = 8;
+  for (let i = 0; i < 32; i++) {
+    const raw = Buffer.from(`-- lua file ${i}\nreturn ${i}\n`.repeat(20));
+    const z = deflateRawSync(raw);
+    chunks.push(z);
+    entries.push([`scripts/f${i}.lua`, raw.length, 0, off, z.length, 1, '', 0]);
+    off += z.length;
+  }
+  const asset = Buffer.from('<AnimatedActor/>'.repeat(100));
+  const az = deflateRawSync(asset);
+  chunks.push(az);
+  entries.push(['resources/gfx/hero.anm2', asset.length, 0, off, az.length, 1, '', 0]);
+  const packBytes = new Uint8Array(Buffer.concat(chunks));
+  const packName = `${createHash('sha256').update(packBytes).digest('hex').slice(0, 24)}.bin`;
+  const ix = { v: 1, packs: [[packName, packBytes.length, 'eager']], f: entries };
+
+  const store = createPackStore({
+    fetch: async () => new Response(packBytes, { status: 200 }),
+    caches: null,
+    ...quick,
+  });
+  const pm = createPackedMods({ store, fileBytes: 1 << 20 });
+  await pm.add('big', 'https://cdn.example/pk', parseIndex(JSON.stringify(ix)));
+  assert.equal(pm.held().packBytes, packBytes.length);
+  assert.equal(pm.held().files, 0);
+
+  // lua() returns all 32 files in order without polluting decoded LRU
+  const luas = await pm.lua('big');
+  assert.equal(luas.length, 32);
+  assert.equal(luas[0][0], 'scripts/f0.lua');
+  assert.equal(luas[31][0], 'scripts/f31.lua');
+  assert.ok(Buffer.from(luas[17][1]).toString('utf8').includes('return 17'));
+  assert.equal(pm.held().files, 0, 'lua() does not pollute decoded LRU');
+  assert.equal(pm.held().fileBytes, 0);
+
+  // Regular pread caches deflated asset and tracks exact byte count
+  const got = await settle(pm.pread('mods/big/resources/gfx/hero.anm2', 0, asset.length));
+  assert.deepEqual(Buffer.from(got), asset);
+  assert.equal(pm.held().files, 1);
+  assert.equal(pm.held().fileBytes, asset.length);
+  pm.release();
+  assert.equal(pm.held().files, 0);
+  assert.equal(pm.held().fileBytes, 0);
+});
+
+test('Release 30 packedMods: unpin keeps decoded, WAVs bypass decoded LRU via 1-slot stream, concurrent body dedupes, warm is cache-only', async () => {
+  const hashName = (buf) => `${createHash('sha256').update(buf).digest('hex').slice(0, 24)}.bin`;
+  const anm = Buffer.from('<AnimatedActor version="1"/>'.repeat(200));
+  const anmZ = deflateRawSync(anm);
+  const stb = Buffer.from('STB_ROOM_DATA_'.repeat(300));
+  const stbZ = deflateRawSync(stb);
+  const wavBuf = wav(7, 8000);
+  const wavZ = deflateRawSync(wavBuf);
+
+  const hdr = Buffer.from([0x49, 0x4d, 0x50, 0x4b, 1, 0, 0, 0]);
+  const eagerPack = new Uint8Array(Buffer.concat([hdr, anmZ]));
+  const stbPack = new Uint8Array(Buffer.concat([hdr, stbZ]));
+  const wavPack = new Uint8Array(Buffer.concat([hdr, wavZ]));
+  const eagerName = hashName(eagerPack), stbName = hashName(stbPack), wavName = hashName(wavPack);
+  const byName = new Map([[eagerName, eagerPack], [stbName, stbPack], [wavName, wavPack]]);
+
+  const ix = {
+    v: 1,
+    packs: [
+      [eagerName, eagerPack.length, 'eager'],
+      [stbName, stbPack.length, 'lazy'],
+      [wavName, wavPack.length, 'wav'],
+    ],
+    f: [
+      ['resources/gfx/boss.anm2', anm.length, 0, 8, anmZ.length, 1, '', 0],
+      ['resources/rooms/01.basement.stb', stb.length, 1, 8, stbZ.length, 1, '', 0],
+      ['resources/sfx/hit.wav', wavBuf.length, 2, 8, wavZ.length, 1, '', 0],
+    ],
+  };
+
+  // Pre-seed stbPack in Cache API ONLY (so warm() loads it with zero network fetches)
+  const caches = cacheApi();
+  const c = await caches.open(PACK_CACHE);
+  await c.put('https://modpacks.isaac.invalid/' + stbName, new Response(stbPack));
+
+  const fetched = [];
+  const store = createPackStore({
+    caches,
+    fetch: async (url) => {
+      const nm = url.split('/').pop();
+      fetched.push(nm);
+      return new Response(byName.get(nm), { status: 200 });
+    },
+    ...quick,
+  });
+
+  // File cache fits boss.anm2 only (tiny cap so any WAV insertion would have evicted boss.anm2!)
+  const pm = createPackedMods({ store, holdBytes: 1 << 20, fileBytes: anm.length + 100 });
+  await pm.add('ff', 'https://cdn.example/pk', parseIndex(JSON.stringify(ix)));
+  assert.deepEqual(fetched, [eagerName]);
+
+  // 1. Concurrent preads of the same deflated asset deduplicate body() decode
+  const [r1, r2] = await Promise.all([
+    settle(pm.pread('mods/ff/resources/gfx/boss.anm2', 0, 32)),
+    settle(pm.pread('mods/ff/resources/gfx/boss.anm2', 32, 32)),
+  ]);
+  assert.deepEqual(Buffer.from(r1), anm.subarray(0, 32));
+  assert.deepEqual(Buffer.from(r2), anm.subarray(32, 64));
+  assert.equal(pm.held().files, 1);
+
+  // 2. unpin() keeps hot decoded files (unlike release())
+  pm.unpin();
+  assert.equal(pm.held().files, 1, 'unpin preserves decoded LRU');
+  assert.equal(pm.held().fileBytes, anm.length);
+  assert.ok(pm.pread('mods/ff/resources/gfx/boss.anm2', 0, 16) instanceof Uint8Array, 'still sync hit after unpin');
+
+  // 3. Deflated WAV bypasses decoded LRU (boss.anm2 is NOT evicted!), serves sequential chunks synchronously, drops at EOF
+  const waitedBefore = pm.stats.waited, heldBefore = pm.stats.held;
+  const w1 = await settle(pm.pread('mods/ff/resources/sfx/hit.wav', 0, 4096));
+  assert.deepEqual(Buffer.from(w1), wavBuf.subarray(0, 4096));
+  assert.equal(pm.stats.waited, waitedBefore + 1);
+  assert.equal(pm.held().files, 1, 'WAV did not pollute or evict decoded LRU');
+  const w2 = pm.pread('mods/ff/resources/sfx/hit.wav', 4096, 4096);
+  assert.ok(w2 instanceof Uint8Array, 'second WAV chunk hits 1-slot stream buffer synchronously');
+  assert.deepEqual(Buffer.from(w2), wavBuf.subarray(4096, 8192));
+  assert.equal(pm.stats.held, heldBefore + 1);
+  const w3 = pm.pread('mods/ff/resources/sfx/hit.wav', 8192, wavBuf.length - 8192);
+  assert.ok(w3 instanceof Uint8Array, 'final WAV chunk hits synchronously and drops stream at EOF');
+  assert.deepEqual(Buffer.from(w3), wavBuf.subarray(8192));
+  assert.equal(pm.readNow('mods/ff/resources/sfx/hit.wav'), null, 'stream buffer released once EOF is read');
+  assert.ok(pm.pread('mods/ff/resources/gfx/boss.anm2', 0, 16) instanceof Uint8Array, 'boss.anm2 survived WAV playback');
+
+  // 4. warm() loads cached .stb pack from Cache API with ZERO network fetches
+  const fetchedBeforeWarm = fetched.length;
+  const warmed = await pm.warm({ maxBytes: 1 << 20 });
+  assert.equal(warmed.packs, 1, 'warmed cached .stb lazy pack');
+  assert.equal(warmed.bytes, stbPack.length);
+  assert.equal(fetched.length, fetchedBeforeWarm, 'warm never fetches from network');
+  const stbGot = await settle(pm.pread('mods/ff/resources/rooms/01.basement.stb', 0, stb.length));
+  assert.deepEqual(Buffer.from(stbGot), stb);
+  assert.equal(fetched.length, fetchedBeforeWarm, 'reading warmed .stb pack hits RAM with zero network fetches');
+
+  // 5. packedBudget scales by deviceMemory
+  assert.deepEqual(packedBudget(8), { holdBytes: 192 << 20, fileBytes: 64 << 20, warmBytes: 16 << 20 });
+  assert.deepEqual(packedBudget(4), { holdBytes: 96 << 20, fileBytes: 32 << 20, warmBytes: 16 << 20 });
+  assert.deepEqual(packedBudget(2), { holdBytes: 24 << 20, fileBytes: 8 << 20, warmBytes: 0 });
+});
+
+test('Release 30b: jsDelivr 403 instant fallback (raw.githubusercontent -> fastly), SHA-256 rejection of corrupt fallbacks, and strictly cache-only warm()', async () => {
+  const sha = '82d5e26157bc65e0953917098c2a95ff707680cb';
+  const jsdBase = `https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@${sha}/mods/pk`;
+  const rawBase = `https://raw.githubusercontent.com/chiikabu/boi-portable/${sha}/mods/pk`;
+  const fastBase = `https://fastly.jsdelivr.net/gh/chiikabu/boi-portable@${sha}/mods/pk`;
+
+  // 1. jsdelivrFallbacks only matches pinned 40-hex commit SHAs
+  assert.deepEqual(jsdelivrFallbacks(`${jsdBase}/abc.bin`), [`${rawBase}/abc.bin`, `${fastBase}/abc.bin`]);
+  assert.deepEqual(jsdelivrFallbacks('https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@main/mods/pk/abc.bin'), []);
+  assert.deepEqual(jsdelivrFallbacks('https://cdn.example/pk/abc.bin'), []);
+
+  const hdr = Buffer.from([0x49, 0x4d, 0x50, 0x4b, 1, 0, 0, 0]);
+  const payload = deflateRawSync(Buffer.from('STB_ROOM_3786_RESPITE_'.repeat(120)));
+  const goodPack = new Uint8Array(Buffer.concat([hdr, payload]));
+  const corruptPack = new Uint8Array(goodPack);
+  corruptPack[corruptPack.length - 1] ^= 0xff;
+  const packName = `${createHash('sha256').update(goodPack).digest('hex').slice(0, 20)}.bin`;
+
+  // 2. jsDelivr 403 -> instant raw.githubusercontent.com 200 with 0 ms sleep
+  {
+    const asked = [], sleeps = [];
+    const store = createPackStore({
+      caches: cacheApi(),
+      sleep: async (ms) => { sleeps.push(ms); },
+      fetch: async (url) => {
+        asked.push(url);
+        if (url.startsWith(jsdBase)) return new Response('cold', { status: 403 });
+        if (url.startsWith(rawBase)) return new Response(goodPack, { status: 200 });
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const got = await store.getFrom(jsdBase, packName, goodPack.length);
+    assert.deepEqual(Buffer.from(got.bytes), Buffer.from(goodPack));
+    assert.deepEqual(asked, [`${jsdBase}/${packName}`, `${rawBase}/${packName}`]);
+    assert.equal(sleeps.length, 0, 'zero sleep when raw.githubusercontent.com answers immediately');
+  }
+
+  // 3. jsDelivr 403 + blocked raw.githubusercontent.com -> instant fastly.jsdelivr.net 200 with 0 ms sleep
+  {
+    const asked = [], sleeps = [];
+    const store = createPackStore({
+      caches: cacheApi(),
+      sleep: async (ms) => { sleeps.push(ms); },
+      fetch: async (url) => {
+        asked.push(url);
+        if (url.startsWith(jsdBase)) return new Response('cold', { status: 403 });
+        if (url.startsWith(rawBase)) throw new TypeError('Failed to fetch (firewalled)');
+        if (url.startsWith(fastBase)) return new Response(goodPack, { status: 200 });
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const got = await store.getFrom(jsdBase, packName, goodPack.length);
+    assert.deepEqual(Buffer.from(got.bytes), Buffer.from(goodPack));
+    assert.deepEqual(asked, [`${jsdBase}/${packName}`, `${rawBase}/${packName}`, `${fastBase}/${packName}`]);
+    assert.equal(sleeps.length, 0, 'zero sleep when fastly fallback answers');
+  }
+
+  // 4a. Corrupted fallback on raw is rejected by namedRight() and falls through to valid fastly
+  {
+    const store = createPackStore({
+      caches: cacheApi(),
+      sleep: async () => {},
+      fetch: async (url) => {
+        if (url.startsWith(jsdBase)) return new Response('cold', { status: 403 });
+        if (url.startsWith(rawBase)) return new Response(corruptPack, { status: 200 });
+        if (url.startsWith(fastBase)) return new Response(goodPack, { status: 200 });
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const got = await store.getFrom(jsdBase, packName, goodPack.length);
+    assert.deepEqual(Buffer.from(got.bytes), Buffer.from(goodPack));
+    assert.equal(store.stats.rejected, 1, 'corrupted raw fallback rejected by SHA-256 check');
+  }
+
+  // 4b. All fallbacks corrupted -> rejected cleanly, never accepted or cached, progressive retry backoff (<22s first retry)
+  {
+    const sleeps = [];
+    const caches = cacheApi();
+    const store = createPackStore({
+      caches,
+      retries: 2,
+      coldTries: 2,
+      sleep: async (ms) => { sleeps.push(ms); },
+      fetch: async (url) => {
+        if (url.startsWith(jsdBase)) return new Response('cold', { status: 403 });
+        return new Response(corruptPack, { status: 200 });
+      },
+    });
+    await assert.rejects(store.getFrom(jsdBase, packName, goodPack.length));
+    assert.ok(store.stats.rejected >= 2, 'corrupted fallback bytes always refused');
+    assert.equal(await store.has(packName), false, 'corrupted bytes never cached');
+    assert.deepEqual(sleeps, [3000, 10000], 'progressive shorter backoff instead of 22s x 3');
+  }
+
+  // 5. fetchMod and fetchCatalogueList also fall back on pinned jsDelivr 403
+  {
+    const modBase = `https://cdn.jsdelivr.net/gh/chiikabu/boi-portable@${sha}/mods`;
+    const cat = await fetchCatalogueList(modBase, async (url) => {
+      if (url.includes('cdn.jsdelivr.net')) return new Response('cold', { status: 403 });
+      return new Response(JSON.stringify({ mods: [{ id: 'repentogon' }] }), { status: 200 });
+    });
+    assert.equal(cat.mods[0].id, 'repentogon');
+    const modBytes = await fetchMod(modBase, { id: 'repentogon', parts: 1, bytes: 4 }, null, async (url) => {
+      if (url.includes('cdn.jsdelivr.net')) return new Response('cold', { status: 403 });
+      return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+    });
+    assert.deepEqual([...modBytes], [1, 2, 3, 4]);
+  }
+
+  // 6. warm() is strictly cache-only (eviction race never triggers network fetch or onWanted/urgent)
+  {
+    const netAsked = [];
+    let wantedCount = 0;
+    const caches = cacheApi();
+    const store = createPackStore({
+      caches,
+      fetch: async (url) => { netAsked.push(url); return new Response(goodPack, { status: 200 }); },
+      ...quick,
+    });
+    store.onWanted(() => { wantedCount += 1; });
+    const ix = {
+      v: 1,
+      packs: [[packName, goodPack.length, 'lazy']],
+      f: [['resources/rooms/01.basement.stb', Buffer.from('STB_ROOM_3786_RESPITE_'.repeat(120)).length, 0, 8, payload.length, 1, '', 0]],
+    };
+    const pm = createPackedMods({ store, holdBytes: 1 << 20, fileBytes: 1 << 20 });
+    await pm.add('ff', jsdBase, parseIndex(JSON.stringify(ix)));
+    // Fake store.names() returning packName even though cache does NOT have it (eviction race!)
+    const origNames = store.names;
+    store.names = async () => new Set([packName]);
+    const r = await pm.warm({ maxBytes: 1 << 20, delayMs: 0 });
+    store.names = origNames;
+    assert.equal(r.packs, 0, 'evicted pack is skipped cleanly');
+    assert.equal(netAsked.length, 0, 'warm() NEVER hits the network even on cache eviction race');
+    assert.equal(wantedCount, 0, 'warm() NEVER triggers onWanted / aborts packDownloader');
+    assert.equal(store.urgent(), 0);
+  }
+
+  // 7. boot_web.mjs catches throws inside put(b) (non-fatal offline skip or failRead) and does not run a second warm() at frame 600
+  const b = src('boot_web.mjs');
+  assert.ok(b.includes('return got.then(put).catch(onErr);'), 'put(b) throws are caught cleanly');
+  assert.equal((b.match(/packedMods\.warm\(/g) || []).length, 1, 'warm() runs at most once (not again at frame 600 during gameplay)');
+});
+
+test('R34: IMPK codec 2 rehydrates compressed 16-bit PCM WAVs with header, exact size, post-data trailer, and stream-once chunking', async () => {
+  // Build a stereo 16-bit 44100 Hz WAV with a pre-data LIST chunk AND a post-data INFO trailer
+  const ch = 2, rate = 44100, frames = 128;
+  const fmt = Buffer.alloc(24);
+  fmt.write('fmt ', 0); fmt.writeUInt32LE(16, 4); fmt.writeUInt16LE(1, 8); fmt.writeUInt16LE(ch, 10);
+  fmt.writeUInt32LE(rate, 12); fmt.writeUInt32LE(rate * ch * 2, 16); fmt.writeUInt16LE(ch * 2, 20); fmt.writeUInt16LE(16, 22);
+  const preList = Buffer.concat([Buffer.from('LIST'), Buffer.from([8, 0, 0, 0]), Buffer.from('INFO1234')]);
+  const pcmLen = frames * ch * 2;
+  const pcm = Buffer.alloc(pcmLen);
+  const planes = [new Float32Array(frames), new Float32Array(frames)];
+  for (let i = 0; i < frames; i++) {
+    const l = ((i * 521) % 40000) - 20000;
+    const r = -(((i * 317) % 40000) - 20000);
+    pcm.writeInt16LE(l, i * 4);
+    pcm.writeInt16LE(r, i * 4 + 2);
+    planes[0][i] = l < 0 ? l / 32768 : l / 32767;
+    planes[1][i] = r < 0 ? r / 32768 : r / 32767;
+  }
+  const trailer = Buffer.concat([Buffer.from('smpl'), Buffer.from([4, 0, 0, 0]), Buffer.from([9, 8, 7, 6])]);
+  const dataHdr = Buffer.concat([Buffer.from('data'), Buffer.alloc(4)]);
+  dataHdr.writeUInt32LE(pcmLen, 4);
+  const riffHdr = Buffer.alloc(12);
+  riffHdr.write('RIFF', 0);
+  riffHdr.writeUInt32LE(4 + fmt.length + preList.length + dataHdr.length + pcmLen + trailer.length, 4);
+  riffHdr.write('WAVE', 8);
+  const fullWav = Buffer.concat([riffHdr, fmt, preList, dataHdr, pcm, trailer]);
+  const hdrLen = riffHdr.length + fmt.length + preList.length + dataHdr.length;
+  const hdr = new Uint8Array(fullWav.subarray(0, hdrLen));
+
+  // Pack codec 2 payload: [u32 trailerLen | trailer | fakeEncodedAudio]
+  const encodedAudio = Buffer.from('FAKE_MP3_OR_FLAC_PAYLOAD');
+  const tLenBuf = Buffer.alloc(4); tLenBuf.writeUInt32LE(trailer.length, 0);
+  const stored = Buffer.concat([tLenBuf, trailer, encodedAudio]);
+
+  // 1. Direct decodeAudioWav test
+  let decodeCalls = 0;
+  const fakeDecode = async (audioBytes, meta) => {
+    decodeCalls += 1;
+    assert.deepEqual(Buffer.from(audioBytes), encodedAudio, 'decoder receives exact encoded audio slice');
+    assert.deepEqual(meta, { channels: ch, sampleRate: rate });
+    return { numberOfChannels: ch, length: frames, getChannelData: (c) => planes[c] };
+  };
+  const rebuilt = await decodeAudioWav(hdr, new Uint8Array(stored), fullWav.length, fakeDecode);
+  assert.equal(rebuilt.length, fullWav.length, 'rebuilt WAV matches exact index byte size');
+  assert.deepEqual(Buffer.from(rebuilt), fullWav, 'header, interleaved 16-bit PCM, and post-data trailer round-trip bit-exactly');
+
+  // 2. Full createPackedMods + parseIndex integration: header read is sync from mod.heads,
+  //    body read decodes once and serves sequential chunked preads synchronously from lastStream!
+  const makePack = (body) => {
+    const bytes = Buffer.concat([Buffer.from('IMPK\x01\x00\x00\x00'), body]);
+    const name = `${createHash('sha256').update(bytes).digest('hex').slice(0, 20)}.bin`;
+    return { name, bytes };
+  };
+  const headsPack = makePack(Buffer.from(hdr));
+  const wavPack = makePack(stored);
+  const byName = new Map([[headsPack.name, headsPack.bytes], [wavPack.name, wavPack.bytes]]);
+  const store = createPackStore({
+    caches: null, retries: 0,
+    fetch: async (url) => {
+      const b = byName.get(url.split('/').pop());
+      return b ? new Response(b, { status: 200 }) : new Response(null, { status: 404 });
+    },
+  });
+  const ix = parseIndex(JSON.stringify({
+    v: 1,
+    packs: [[headsPack.name, headsPack.bytes.length, 'eager'], [wavPack.name, wavPack.bytes.length, 'wav']],
+    f: [['resources/sfx/boss_roar.wav', fullWav.length, 1, 8, stored.length, 2, '0123456789abcdef', hdrLen]],
+    alias: [],
+    heads: [0, 8, hdrLen],
+  }));
+  decodeCalls = 0;
+  const pm = createPackedMods({ store, decodeAudio: fakeDecode });
+  await pm.add('ff', 'https://cdn.example/pk', ix);
+
+  // Boot header scan: synchronous from mod.heads, 0 audio decodes!
+  const syncHdr = pm.pread('mods/ff/resources/sfx/boss_roar.wav', 0, hdrLen);
+  assert.ok(syncHdr instanceof Uint8Array, 'WAV header pread answers synchronously from mod.heads');
+  assert.deepEqual(Buffer.from(syncHdr), fullWav.subarray(0, hdrLen));
+  assert.equal(decodeCalls, 0, 'header read never decodes codec 2 audio body');
+
+  // Sequential chunked body reads: 1st async decode, 2nd & 3rd sync from lastStream, dropped at EOF
+  const chunk1 = await pm.pread('mods/ff/resources/sfx/boss_roar.wav', hdrLen, 128);
+  assert.equal(decodeCalls, 1);
+  assert.deepEqual(Buffer.from(chunk1), fullWav.subarray(hdrLen, hdrLen + 128));
+  const chunk2 = pm.pread('mods/ff/resources/sfx/boss_roar.wav', hdrLen + 128, fullWav.length - (hdrLen + 128));
+  assert.ok(chunk2 instanceof Uint8Array, 'subsequent chunk reads synchronously from lastStream');
+  assert.deepEqual(Buffer.from(chunk2), fullWav.subarray(hdrLen + 128));
+  assert.equal(decodeCalls, 1, 'sequential chunked reads never re-decode codec 2 audio');
+
+  // 3. parseIndex rejects unknown codec or codec 2 without WAV header
+  assert.throws(() => parseIndex(JSON.stringify({ v: 1, packs: [[wavPack.name, wavPack.bytes.length, 'wav']], f: [['a.wav', 100, 0, 8, 20, 9, '', 44]], heads: [0, 8, 44] })), /unsupported pack codec/);
+  assert.throws(() => parseIndex(JSON.stringify({ v: 1, packs: [[wavPack.name, wavPack.bytes.length, 'wav']], f: [['a.wav', 100, 0, 8, 20, 2, '', 0]], heads: null })), /codec 2 requires WAV header/);
 });

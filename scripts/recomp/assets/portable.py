@@ -40,12 +40,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.parse
@@ -54,7 +56,7 @@ import urllib.request
 MIB = 1 << 20
 PAGE = "play.html"
 TOP_FILES = ("boot.wasm", "isaac.segs.bin", "boot-trail.json")
-MODULES = ("boot.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_controls.mjs", "play.mjs")
+MODULES = ("boot.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_keyboard.mjs", "touch_controls.mjs", "coop.mjs", "coop_menu.mjs", "play.mjs")
 # the archives the engine reads as 1 MiB windows (boot_web.mjs LAZY_ARCHIVES)
 WINDOWED = ("resources/packed/music.a", "resources/packed/videos.a",
             "resources/packed/afterbirth.a", "resources/packed/afterbirthp.a")
@@ -63,11 +65,29 @@ WINDOW = MIB                   # the engine's window, and the range granularity
 # Window recipes (recipe.py): a window of a version-0 archive shipped as its entries' plain
 # bytes, PCM coded losslessly, rebuilt by isaacRecipeDecode. The page defines the function
 # globally ahead of the provider, which hands its source text to the reader Worker too.
-RECIPE_JS = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "recipe.js"),
-                 encoding="utf-8").read()
+WEB_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web"))
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+RECIPE_JS = open(os.path.join(WEB_DIR, "recipe.js"), encoding="utf-8").read()
+SW_JS_PATH = os.path.join(WEB_DIR, "sw.js")
+SW_JS = open(SW_JS_PATH, encoding="utf-8").read()
+MANIFEST_PATH = os.path.join(REPO_ROOT, "manifest.webmanifest")
 LOADER_GIF_NAME = "loader-isaac.gif"
-LOADER_GIF_CACHE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..",
-                                             ".scratch", "loader-assets"))
+LOADER_GIF_CACHE = os.path.abspath(os.path.join(REPO_ROOT, ".scratch", "loader-assets"))
+
+
+def emit_offline_shell_files(out_dir: str, include_manifest: bool = True) -> list[str]:
+    """Emit sw.js (and manifest.webmanifest when available) alongside Option A HTMLs (Issue #48)."""
+    os.makedirs(out_dir, exist_ok=True)
+    emitted = []
+    sw_out = os.path.join(out_dir, "sw.js")
+    with open(sw_out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(SW_JS)
+    emitted.append(sw_out)
+    if include_manifest and os.path.isfile(MANIFEST_PATH):
+        man_out = os.path.join(out_dir, "manifest.webmanifest")
+        shutil.copyfile(MANIFEST_PATH, man_out)
+        emitted.append(man_out)
+    return emitted
 
 
 def keystream_key(seed: bytes) -> bytes:
@@ -99,13 +119,22 @@ def catalogue_script(args) -> str:
 def scramble(data: bytes, pos: int, key: bytes) -> bytes:
     """XOR `data`, which starts at `pos` in its stream. Reversible from any
     offset, which a range read needs."""
-    if not key:
+    if not key or not data:
         return data
-    out = bytearray(data)
-    for i in range(len(out)):
-        at = pos + i
-        out[i] ^= key[at & 0xFF] ^ ((at >> 8) & 0xFF)
-    return bytes(out)
+    try:
+        import numpy as np
+        at = np.arange(pos, pos + len(data), dtype=np.int64)
+        return (
+            np.frombuffer(data, np.uint8)
+            ^ np.frombuffer(key, np.uint8)[at & 0xFF]
+            ^ ((at >> 8) & 0xFF).astype(np.uint8)
+        ).tobytes()
+    except ImportError:
+        out = bytearray(data)
+        for i in range(len(out)):
+            at = pos + i
+            out[i] ^= key[at & 0xFF] ^ ((at >> 8) & 0xFF)
+        return bytes(out)
 
 
 def minify_js(src: str) -> str:
@@ -193,6 +222,174 @@ def minify_js(src: str) -> str:
             continue
         prev = emit(c); i += 1
     return "".join(out)
+
+
+def _emsdk_node_modules() -> str | None:
+    """Locate a node_modules directory carrying terser / clean-css (e.g. emsdk)."""
+    candidates = []
+    if os.environ.get("EMSDK"):
+        candidates.append(os.path.join(os.environ["EMSDK"], "upstream", "emscripten", "node_modules"))
+    home = os.path.expanduser("~")
+    candidates.extend([
+        os.path.join(home, "emsdk", "upstream", "emscripten", "node_modules"),
+        r"C:\emsdk\upstream\emscripten\node_modules",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "node_modules"),
+    ])
+    for path in candidates:
+        if os.path.isdir(os.path.join(path, "terser")):
+            return os.path.abspath(path)
+    return None
+
+
+def _minify_css_regex(css: str) -> str:
+    s = re.sub(r"/\*[\s\S]*?\*/", "", css)
+    s = re.sub(r"\s+", " ", s)
+    return re.sub(r"\s*([{}:;,>~+])\s*", r"\1", s).strip()
+
+
+_BATCH_MINIFY_JS = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const modRoot = process.argv[1];
+const terser = require(path.join(modRoot, 'terser'));
+let CleanCSS = null;
+for (const rel of ['clean-css', path.join('html-minifier-terser', 'node_modules', 'clean-css')]) {
+  try { CleanCSS = require(path.join(modRoot, rel)); break; } catch {}
+}
+
+function escapeTemplate(code) {
+  return code.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${');
+}
+
+(async () => {
+  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const out = { modules: {}, scripts: {}, css: input.css ?? null };
+  for (const [name, rawSrc] of Object.entries(input.modules || {})) {
+    let src = rawSrc;
+    if (name === 'boot_web.mjs') {
+      const m = /const READER_WORKER = `([\s\S]*?)\r?\n`;/.exec(src);
+      if (m) {
+        const cooked = new Function('return `' + m[1] + '`')();
+        const wres = await terser.minify(cooked, {
+          module: false,
+          compress: { passes: 2 },
+          mangle: { reserved: ['isaacRecipeDecode', 'onmessage', 'postMessage', 'self'] },
+        });
+        if (wres.code) {
+          new Function(wres.code);
+          src = src.slice(0, m.index) + 'const READER_WORKER = `' + escapeTemplate(wres.code) + '`;' + src.slice(m.index + m[0].length);
+        }
+      }
+    }
+    const res = await terser.minify(src, {
+      module: true,
+      toplevel: true,
+      compress: { passes: 2 },
+      mangle: { toplevel: true },
+    });
+    if (!res.code) throw new Error('terser returned empty code for ' + name);
+    out.modules[name] = res.code;
+  }
+  for (const [name, src] of Object.entries(input.scripts || {})) {
+    const isRecipe = name === 'recipe';
+    const res = await terser.minify(src, {
+      module: false,
+      toplevel: false,
+      compress: { passes: 2, unused: !isRecipe },
+      mangle: isRecipe ? { reserved: ['isaacRecipeDecode'] } : true,
+    });
+    if (!res.code) throw new Error('terser returned empty code for script ' + name);
+    if (isRecipe && !res.code.includes('function isaacRecipeDecode(')) {
+      throw new Error('terser dropped function isaacRecipeDecode');
+    }
+    out.scripts[name] = res.code;
+  }
+  if (typeof input.css === 'string' && CleanCSS) {
+    const cres = new CleanCSS({ level: 2 }).minify(input.css);
+    if (!cres.errors.length && cres.styles) out.css = cres.styles;
+  }
+  process.stdout.write(JSON.stringify(out));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + '\n'); process.exit(1); });
+"""
+
+
+def minify_assets(modules: dict[str, str], scripts: dict[str, str] | None = None,
+                  css: str | None = None) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """Option A build-time minification: batched Terser (module+toplevel+READER_WORKER) and
+    clean-css level 2 when available, falling back cleanly to minify_js / regex CSS."""
+    scripts = scripts or {}
+    mod_root = _emsdk_node_modules()
+    node = shutil.which("node")
+    if mod_root and node:
+        payload = json.dumps({"modules": modules, "scripts": scripts, "css": css}, ensure_ascii=False)
+        r = subprocess.run([node, "-e", _BATCH_MINIFY_JS, mod_root], input=payload, text=True,
+                           encoding="utf-8", capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError("minify_assets (terser) failed:\n" + r.stderr)
+        res = json.loads(r.stdout)
+        out_mods = res["modules"]
+        out_scripts = res["scripts"]
+        out_css = res["css"] if res.get("css") is not None else (_minify_css_regex(css) if css is not None else None)
+    else:
+        out_mods = {k: minify_js(v) for k, v in modules.items()}
+        out_scripts = {k: minify_js(v) for k, v in scripts.items()}
+        out_css = _minify_css_regex(css) if css is not None else None
+    for k, v in out_mods.items():
+        if "]]>" in v:
+            raise RuntimeError(f"minified module {k} contains XML CDATA terminator ]]>")
+    for k, v in out_scripts.items():
+        if "]]>" in v:
+            raise RuntimeError(f"minified script {k} contains XML CDATA terminator ]]>")
+    return out_mods, out_scripts, out_css
+
+
+def minify_html_style(html: str, minified_css: str | None = None) -> str:
+    """Replace the first <style>...</style> body with its minified CSS."""
+    m = re.search(r"(<style>)([\s\S]*?)(</style>)", html)
+    if not m:
+        return html
+    css = minified_css if minified_css is not None else _minify_css_regex(m.group(2))
+    return html[:m.start(2)] + css + html[m.end(2):]
+
+
+def pack_trail(entries):
+    """Dictionary-index a [[path, off, len], ...] trail into {d: [...], r: [...]} (lossless).
+
+    Window-aligned 1 MiB reads become 2-element [dictIdx, off // WIN] pairs; any other read
+    stays 3-element [dictIdx, off, len]. PROVIDER_JS expands it in place before play.mjs runs.
+    """
+    if not isinstance(entries, list) or not entries:
+        return entries
+    d, idx, rows = [], {}, []
+    for item in entries:
+        path, off, ln = item[0], item[1], item[2]
+        k = idx.get(path)
+        if k is None:
+            k = len(d)
+            idx[path] = k
+            d.append(path)
+        if ln == WINDOW and off % WINDOW == 0:
+            rows.append([k, off // WINDOW])
+        else:
+            rows.append([k, off, ln])
+    return {"d": d, "r": rows}
+
+
+def slim_manifest(m: dict, keep: set[str] | None = None) -> dict:
+    """Keep only the minimal {path, size, sha256[:16]} entries play.mjs reads (boot.wasm,
+    isaac.segs.bin, boot-trail.json), dropping build metadata and per-instance entries already
+    carried in window.__isaacPortableData.index."""
+    top = set(TOP_FILES)
+    files = []
+    for f in (m.get("files") or []):
+        p = f.get("path")
+        if p not in top or (keep is not None and p not in keep):
+            continue
+        entry = {"path": p, "size": f["size"]}
+        if f.get("sha256"):
+            entry["sha256"] = f["sha256"][:16]
+        files.append(entry)
+    return {"files": files}
 
 
 def human(n: int) -> str:
@@ -409,12 +606,14 @@ def _strip_local(node):
     return node
 
 
-def manifest_for(dist: str, files: list[dict]) -> dict:
+def manifest_for(dist: str, files: list[dict], slim: bool = True) -> dict:
     try:
         m = json.loads(read(os.path.join(dist, "dist.json")).decode("utf-8"))
     except Exception:
         m = {}
     keep = {f["dist"] for f in files}
+    if slim:
+        return slim_manifest(_strip_local(m), keep)
     m["files"] = [f for f in (m.get("files") or []) if f.get("path") in keep]
     return _strip_local(m)
 
@@ -479,11 +678,43 @@ def page_source(dist: str) -> str:
 PROVIDER_JS = r"""
 (function () {
   var P = window.__isaacPortableData, S = P.streams;
-  var WIN = 1048576, CACHE_MAX = 256 * WIN, AHEAD = 8, STREAM_WIDTH = 6;
+  var WA = window.WebAssembly !== undefined ? window.WebAssembly : (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
+  var hasJSPI = !!(WA && typeof WA.Suspending === 'function' && typeof WA.promising === 'function');
+  var isCoopGuest = (function () {
+    try {
+      var c = new URLSearchParams(location.search).get('coop');
+      return !!(c && /^[A-Za-z0-9]{6}$/.test(c.trim()));
+    } catch (e) { return false; }
+  })();
+  var lowRam = (function () {
+    try {
+      var nav = window.navigator !== undefined ? window.navigator : (typeof navigator !== 'undefined' ? navigator : null);
+      if (!nav) return false;
+      var dm = Number(nav.deviceMemory);
+      if (dm > 0 && dm <= 4) return true;
+      return /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || '');
+    } catch (e) { return false; }
+  })();
+  var WIN = 1048576, CACHE_MAX = (lowRam ? 64 : 256) * WIN, AHEAD = lowRam ? 2 : 8, STREAM_WIDTH = lowRam ? 2 : 6;
+  function expandTrail(t) {
+    if (!t || Array.isArray(t) || !t.d) return t;
+    var out = new Array(t.r.length);
+    for (var i = 0; i < t.r.length; i++) {
+      var e = t.r[i];
+      out[i] = e.length === 2 ? [t.d[e[0]], e[1] * WIN, WIN] : [t.d[e[0]], e[1], e[2]];
+    }
+    return out;
+  }
+  if (P.trail && !Array.isArray(P.trail)) P.trail = expandTrail(P.trail);
+  if (P.runTrail && !Array.isArray(P.runTrail)) P.runTrail = expandTrail(P.runTrail);
   // Whole-read chunks are unwrapped once. Windowed chunks keep their stored,
   // scrambled bytes: only a demanded window is copied, unscrambled and inflated.
+  // Stream A chunks belonging solely to boot.wasm stay compressed in `deferred`
+  // until streamed one by one into WebAssembly.compileStreaming (R35 #33/#34).
   var cache = new Map(), cacheBytes = 0, flight = new Map();
+  var deferred = new Map(), rawFlight = new Map();
   var inline = P.blobs || null, ranges = true;
+  var prefetchWanted = false, prefetchStarted = false, rangesReady = false;
   var readOnce = Object.create(null), headLeft = Object.create(null), evicted = [];
   var unread = new Map(), waiting = [];
   function wake() {
@@ -548,6 +779,18 @@ PROVIDER_JS = r"""
   }
   function count(s) { return S[s].stored.length; }
   function chunkLen(s, i) { return S[s].stored[i]; }
+  function logicalLen(s, i) {
+    var st = S[s];
+    return st.bytes ? Math.min(st.size, Math.max(0, st.bytes - i * st.size)) : 0;
+  }
+  function detach(u) {
+    try {
+      if (u && u.buffer && typeof u.buffer.transfer === 'function'
+          && u.byteOffset === 0 && u.byteLength === u.buffer.byteLength) {
+        u.buffer.transfer(0);
+      }
+    } catch (e) { /* already detached or non-transferable */ }
+  }
   function name(s, i, windowRange) {
     var v = S[s].v && S[s].v[i];
     var url = (S[s].base || P.base) + '/' + S[s].tag + i + '.bin' + (v ? '?v=' + v : '');
@@ -676,6 +919,24 @@ PROVIDER_JS = r"""
     if (!S[s].gz) return false;
     return S[s].z ? S[s].z.charAt(i) === '1' : true;
   }
+  var wasmOnly = Object.create(null);
+  (function () {
+    var bw = P.files && P.files['boot.wasm'];
+    if (!bw || !S[bw.s] || !S[bw.s].gz) return;
+    var st = S[bw.s], names = Object.keys(P.files);
+    for (var i = 0; i < count(bw.s); i++) {
+      if (!packed(bw.s, i)) continue;
+      var lo = i * st.size, hi = lo + logicalLen(bw.s, i);
+      if (hi <= lo || bw.at > lo || bw.at + bw.size < hi) continue;
+      var solo = true;
+      for (var j = 0; j < names.length; j++) {
+        if (names[j] === 'boot.wasm') continue;
+        var g = P.files[names[j]];
+        if (g.s === bw.s && g.at < hi && g.at + g.size > lo) { solo = false; break; }
+      }
+      if (solo) wasmOnly[bw.s + ':' + i] = 1;
+    }
+  })();
   var WOFF = [];
   function woff(s) {
     if (WOFF[s]) return WOFF[s];
@@ -690,34 +951,137 @@ PROVIDER_JS = r"""
   // .arrayBuffer()` here left a native copy of every inflated window and chunk in the
   // renderer that no garbage collection ever freed: 199 calls, 197 MB of the renderer's
   // buffer partition by frame 150 (memory-infra; .scratch/mobile-ui/api-bytes.mjs).
-  async function inflate(bytes) {
+  async function inflate(bytes, expectedSize, freeInput) {
     var ds = new DecompressionStream('gzip'), w = ds.writable.getWriter();
-    w.write(bytes).catch(function () { /* the readable side reports it */ });
-    w.close().catch(function () { /* the readable side reports it */ });
-    return await drain(ds.readable);
+    var wp = w.write(bytes).catch(function () { /* the readable side reports it */ });
+    var cp = w.close().catch(function () { /* the readable side reports it */ });
+    var out = await drain(ds.readable, expectedSize);
+    await wp; await cp;
+    if (freeInput) detach(bytes);
+    return out;
   }
-  async function drain(readable) {
-    var rd = readable.getReader(), parts = [], n = 0;
+  async function drain(readable, expectedSize) {
+    var rd = readable.getReader();
+    if (expectedSize > 0) {
+      var out = new Uint8Array(expectedSize), o = 0, extra = null;
+      for (;;) {
+        var c = await rd.read();
+        if (c.done) break;
+        var v = c.value;
+        if (!extra && o + v.length <= expectedSize) {
+          out.set(v, o); o += v.length;
+        } else {
+          if (!extra) extra = [o ? out.subarray(0, o) : new Uint8Array(0)];
+          extra.push(v); o += v.length;
+        }
+      }
+      if (!extra) return o === expectedSize ? out : out.slice(0, o);
+      var big = new Uint8Array(o), p = 0;
+      for (var j = 0; j < extra.length; j++) { big.set(extra[j], p); p += extra[j].length; }
+      return big;
+    }
+    var parts = [], n = 0;
     for (;;) {
-      var c = await rd.read();
-      if (c.done) break;
-      parts.push(c.value); n += c.value.length;
+      var c2 = await rd.read();
+      if (c2.done) break;
+      parts.push(c2.value); n += c2.value.length;
     }
     if (parts.length === 1) return parts[0];
-    var out = new Uint8Array(n), o = 0;
-    for (var i = 0; i < parts.length; i++) { out.set(parts[i], o); o += parts[i].length; }
-    return out;
+    var flat = new Uint8Array(n), q = 0;
+    for (var i = 0; i < parts.length; i++) { flat.set(parts[i], q); q += parts[i].length; }
+    return flat;
   }
   async function window1(s, k, stored) {
     var z = S[s].wz.charAt(k);
     // '2': a recipe (recipe.js) -- inflated, then rebuilt into the archive's own bytes
     if (z === '2') return isaacRecipeDecode(await inflate(stored));
-    return z === '1' ? await inflate(stored) : stored;
+    if (z === '1') {
+      var wlen = S[s].bytes ? Math.min(S[s].win, Math.max(0, S[s].bytes - k * S[s].win)) : 0;
+      return await inflate(stored, wlen, false);
+    }
+    return stored;
   }
   async function unpackWhole(s, i, raw) {
     if (S[s].wl) return raw;
     unscramble(raw, i * S[s].size);
-    return packed(s, i) ? await inflate(raw) : raw;
+    return packed(s, i) ? await inflate(raw, logicalLen(s, i), true) : raw;
+  }
+  var JSDELIVR_RE = /^https:\/\/cdn\.jsdelivr\.net\/gh\/([^/]+)\/([^@]+)@([^/]+)\/([^?#]+)(.*)$/i;
+  var JSDELIVR_HOSTS = ['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'testingcf.jsdelivr.net', 'gcore.jsdelivr.net'];
+  var preferredMirror = 0;
+  function cdnCandidates(url) {
+    var m = JSDELIVR_RE.exec(url);
+    if (!m) return [url];
+    var out = [];
+    for (var k = 0; k < JSDELIVR_HOSTS.length; k++) {
+      out.push('https://' + JSDELIVR_HOSTS[k] + '/gh/' + m[1] + '/' + m[2] + '@' + m[3] + '/' + m[4] + m[5]);
+    }
+    out.push('https://raw.githubusercontent.com/' + m[1] + '/' + m[2] + '/' + m[3] + '/' + m[4]);
+    if (preferredMirror > 0 && preferredMirror < out.length) {
+      var pref = out.splice(preferredMirror, 1)[0];
+      out.unshift(pref);
+    }
+    return out;
+  }
+  async function fetchRaw(s, i) {
+    var baseUrl = name(s, i), urls = cdnCandidates(baseUrl), size = chunkLen(s, i), lastErr = null;
+    for (var k = 0; k < urls.length; k++) {
+      var u = urls[k], r;
+      try {
+        r = await fetch(u);
+      } catch (e) {
+        lastErr = e;
+        if (k + 1 < urls.length) continue;
+        throw e;
+      }
+      if (!r.ok) {
+        await discard(r);
+        lastErr = new Error('piece ' + s + ':' + i + ': HTTP ' + r.status);
+        if (k + 1 < urls.length) continue;
+        throw lastErr;
+      }
+      if (!wholeHeader(r, size)) {
+        await discard(r);
+        lastErr = new Error('piece ' + s + ':' + i + ': invalid whole response');
+        if (k + 1 < urls.length) continue;
+        throw lastErr;
+      }
+      try {
+        var bytes = await body(r, s, i, 0, size);
+        if (urls.length > 1 && u !== baseUrl) {
+          // Map winning URL back to its canonical index (0..4) for subsequent chunks.
+          for (var j = 0; j < JSDELIVR_HOSTS.length; j++) {
+            if (u.indexOf('https://' + JSDELIVR_HOSTS[j] + '/') === 0) { preferredMirror = j; break; }
+          }
+          if (u.indexOf('https://raw.githubusercontent.com/') === 0) preferredMirror = JSDELIVR_HOSTS.length;
+        }
+        return bytes;
+      } catch (e) {
+        lastErr = e;
+        if (k + 1 < urls.length) continue;
+        throw e;
+      }
+    }
+    throw lastErr || new Error('piece ' + s + ':' + i + ': download failed');
+  }
+  function pieceRaw(s, i) {
+    var key = s + ':' + i, hit = deferred.get(key);
+    if (hit) return Promise.resolve(hit);
+    var pr = rawFlight.get(key);
+    if (!pr) {
+      pr = fetchRaw(s, i).then(function (u) {
+        rawFlight.delete(key); deferred.set(key, u); return u;
+      }, function (e) { rawFlight.delete(key); throw e; });
+      rawFlight.set(key, pr);
+    }
+    return pr;
+  }
+  async function takeRaw(s, i) {
+    var key = s + ':' + i, hit = deferred.get(key);
+    if (hit) { deferred.delete(key); return hit; }
+    var raw = await pieceRaw(s, i);
+    if (deferred.get(key) === raw) { deferred.delete(key); return raw; }
+    return raw.slice();
   }
   function piece(s, i, pre) {
     var key = s + ':' + i, hit = touch(key);
@@ -731,16 +1095,9 @@ PROVIDER_JS = r"""
     return pre ? pr : pr.then(function (u) { wasRead(key); return u; });
   }
   async function piece1(s, i) {
-    var r = await fetch(name(s, i)), size = chunkLen(s, i);
-    if (!r.ok) {
-      await discard(r);
-      throw new Error('piece ' + s + ':' + i + ': HTTP ' + r.status);
-    }
-    if (!wholeHeader(r, size)) {
-      await discard(r);
-      throw new Error('piece ' + s + ':' + i + ': invalid whole response');
-    }
-    return remember(s + ':' + i, await unpackWhole(s, i, await body(r, s, i, 0, size)));
+    var key = s + ':' + i;
+    var raw = (deferred.has(key) || rawFlight.has(key)) ? await takeRaw(s, i) : await fetchRaw(s, i);
+    return remember(key, await unpackWhole(s, i, raw));
   }
   function inWindow(p) {
     var st = S[p.s];
@@ -892,7 +1249,8 @@ PROVIDER_JS = r"""
         if (paced) await room(key);
         if (loaded[key]) { markRead(key); continue; }
         try {
-          await piece(s, i, true);
+          if (wasmOnly[key]) await pieceRaw(s, i);
+          else await piece(s, i, true);
           if (unread.has(key)) { unread.set(key, true); wake(); }
         } catch (e) { markRead(key); /* a later demand retries the cleared flight */ }
       }
@@ -943,10 +1301,60 @@ PROVIDER_JS = r"""
     var keys = Array.from(cache.keys());
     for (var k = 0; k < keys.length; k++) {
       if (!S[Number(keys[k].split(':')[0])].gz) continue;
-      freed += cache.get(keys[k]).length;
+      var buf = cache.get(keys[k]);
+      freed += buf.length;
       forget(keys[k]);
+      detach(buf);
     }
+    deferred.forEach(function (u) { freed += u.length; detach(u); });
+    deferred.clear();
     return { kept: n, freed: freed };
+  }
+  function startPrefetch() {
+    if (!P.base || !hasJSPI || isCoopGuest) return false;
+    prefetchWanted = true;
+    if (!rangesReady || ranges || prefetchStarted) return false;
+    prefetchStarted = true;
+    prefetchAll();
+    return true;
+  }
+  function streamFor(rel) {
+    if (!P.base || typeof ReadableStream !== 'function') return null;
+    if (window.isaacPortable) window.isaacPortable.lastStreamError = null;
+    if (kept[rel]) {
+      var kbuf = kept[rel].slice(), sent = false;
+      return new ReadableStream({
+        pull: function (c) { if (sent) c.close(); else { sent = true; c.enqueue(kbuf); } }
+      });
+    }
+    var parts = locate(rel, 0, 0);
+    if (!parts || !parts.length) return null;
+    var idx = 0;
+    return new ReadableStream({
+      async pull(controller) {
+        try {
+          if (idx >= parts.length) { controller.close(); return; }
+          var p = parts[idx++], key = p.s + ':' + p.i, bytes;
+          if (S[p.s].gz) {
+            if (wasmOnly[key] && !cache.has(key) && p.within === 0 && p.take === logicalLen(p.s, p.i)) {
+              var raw = await takeRaw(p.s, p.i);
+              unscramble(raw, p.i * S[p.s].size);
+              bytes = packed(p.s, p.i) ? await inflate(raw, p.take, true) : raw;
+              markRead(key);
+            } else {
+              bytes = await slicePiece(p, await piece(p.s, p.i));
+            }
+          } else {
+            bytes = await ranged(p);
+          }
+          if (bytes.length !== p.take) throw new Error('piece ' + p.s + ':' + p.i + ': short decoded read');
+          controller.enqueue(bytes);
+        } catch (e) {
+          if (window.isaacPortable) window.isaacPortable.lastStreamError = (e && e.message) ? e.message : String(e);
+          throw e;
+        }
+      }
+    });
   }
   function keptBytes(rel, off, len) {
     var u = kept[rel];
@@ -955,12 +1363,15 @@ PROVIDER_JS = r"""
   }
   window.isaacPortable = {
     release: release,
+    startPrefetch: startPrefetch,
+    streamFor: streamFor,
+    lastStreamError: null,
     manifest: P.manifest,
     index: P.index,
     trail: P.trail || null,
     status: P.status,
     ready: (async function () {
-      if (!P.base) return ranges;
+      if (!P.base || !hasJSPI || isCoopGuest) return ranges;
       var required = [];
       for (var s = 0; s < S.length; s++) {
         if (!S[s].gz) continue;
@@ -968,7 +1379,11 @@ PROVIDER_JS = r"""
       }
       fetchList(required, 4);
       await probeRanges();
-      if (!ranges) prefetchAll();
+      rangesReady = true;
+      if (!ranges && prefetchWanted && !prefetchStarted) {
+        prefetchStarted = true;
+        prefetchAll();
+      }
       return ranges;
     })(),
     ranges: function () { return ranges; },
@@ -1024,7 +1439,7 @@ MODULE_LOADER_JS = r"""
   // blob URL, and a blob's imports do not resolve relative to the page -- so the
   // sources are rewritten to import from the map before they are turned into blobs.
   var src = window.__isaacModules, url = {};
-  var order = ['boot.mjs', 'gamepad.mjs', 'menu_overlay.mjs', 'zip.mjs', 'mod_browser.mjs', 'mods.mjs', 'touch_input.mjs', 'touch_game.mjs', 'touch_controls.mjs', 'boot_web.mjs', 'play.mjs'];
+  var order = ['boot.mjs', 'gamepad.mjs', 'menu_overlay.mjs', 'zip.mjs', 'mod_browser.mjs', 'mods.mjs', 'touch_input.mjs', 'touch_game.mjs', 'touch_keyboard.mjs', 'touch_controls.mjs', 'coop.mjs', 'coop_menu.mjs', 'boot_web.mjs', 'play.mjs'];
   for (var i = 0; i < order.length; i++) {
     var name = order[i];
     var text = src[name].replace(/(["'])\.\/([A-Za-z0-9_.-]+\.mjs)\1/g, function (_m, _q, dep) {
@@ -1118,14 +1533,17 @@ def cmd_chunks(args) -> int:
     # the largest thing in part A: 10.98 -> 10.55 MB, 3.9%, for 282 s. Across
     # part A that is ~0.55 MB for about six minutes of build, which is why it is
     # a flag and not the default.
-    def _gzip(b):
+    def _gzip_fast(b):
+        return gzip.compress(b, 9, mtime=0)
+
+    def _gzip_a(b):
         if not args.zopfli:
             return gzip.compress(b, 9, mtime=0)
         try:
             import zopfli.gzip
         except ImportError:
             raise SystemExit("--zopfli needs the zopfli package (pip install zopfli)")
-        return zopfli.gzip.compress(b)
+        return zopfli.gzip.compress(b, numiterations=getattr(args, "zopfli_iters", 15))
 
     # Round 89: which chunks of a compressed stream actually ARE compressed. A
     # window of Theora or Vorbis gives back 100.0% of what it is handed, so
@@ -1135,11 +1553,11 @@ def cmd_chunks(args) -> int:
     # with the gzip magic by chance, and 522 windows make that a 1-in-125 bet.
     zflag = {}
 
-    def emit_for(tag, gz, size):
+    def emit_for(tag, gz, size, gzfn=_gzip_fast):
         def emit(i, b):
             body = b
             if gz:
-                packed = _gzip(b)
+                packed = gzfn(b)
                 if len(packed) <= len(b) - (len(b) >> 6):      # at least 1.6% off
                     body = packed
                 zflag.setdefault(tag, []).append(1 if body is not b else 0)
@@ -1155,16 +1573,34 @@ def cmd_chunks(args) -> int:
         written[0] = sum(os.path.getsize(os.path.join(data_dir, n))
                          for n in os.listdir(data_dir) if n.endswith(".bin"))
     else:
-        n_a = cut(whole, a_size, emit_for("a", True, a_size))
+        if args.zopfli:
+            a_chunks = []
+            cut(whole, a_size, lambda i, b: a_chunks.append((i, b)))
+            def _pack_a(pair):
+                i, b = pair
+                packed = _gzip_a(b)
+                is_gz = len(packed) <= len(b) - (len(b) >> 6)
+                body = scramble(packed if is_gz else b, i * a_size, key)
+                with open(os.path.join(data_dir, "a%d.bin" % i), "wb") as f:
+                    f.write(body)
+                return i, (1 if is_gz else 0), len(body)
+            with ThreadPoolExecutor(max_workers=min(4, max(1, len(a_chunks)))) as ex:
+                results = sorted(ex.map(_pack_a, a_chunks))
+            n_a = len(results)
+            zflag["a"] = [r[1] for r in results]
+            written[0] += sum(r[2] for r in results)
+        else:
+            n_a = cut(whole, a_size, emit_for("a", True, a_size, _gzip_fast))
         if b_wingz:
-            packer = WindowPacker(b_size // WINDOW, key, data_dir, "b", _gzip,
-                                  recipe_for=_recipe_windows(windowed, b_len, args.recipe or []))
+            vorbis_q = getattr(args, "recipe_vorbis", None)
+            packer = WindowPacker(b_size // WINDOW, key, data_dir, "b", _gzip_fast,
+                                  recipe_for=_recipe_windows(windowed, b_len, args.recipe or [], vorbis=vorbis_q))
             cut(windowed, WINDOW, packer.add)
             packer.flush()
             n_b = packer.chunks
             written[0] += packer.written
         else:
-            n_b = cut(windowed, b_size, emit_for("b", b_gz, b_size))
+            n_b = cut(windowed, b_size, emit_for("b", b_gz, b_size, _gzip_fast))
     # Round 86d: a token per chunk, from that chunk's own bytes, which rides in
     # its URL. jsDelivr answers these with `max-age=604800`, so a returning
     # visitor keeps chunks for a week -- and a rebuild that changes only part A
@@ -1212,30 +1648,45 @@ def cmd_chunks(args) -> int:
     # the boot trail is small and boot_web.mjs asks for it by name: inline it so the
     # page needs nothing beside itself
     trail = os.path.join(args.dist, "boot-trail.json")
+    trail_count = 0
     if os.path.isfile(trail):
-        data["trail"] = json.loads(read(trail).decode("utf-8"))
-    head = ('<script>window.__isaacPortableData = ' + json.dumps(data, separators=(",", ":")) + ';</script>\n'
-            + catalogue_script(args) +
-            '<script>' + RECIPE_JS + PROVIDER_JS + '</script>')
+        raw_trail = json.loads(read(trail).decode("utf-8"))
+        trail_count = len(raw_trail)
+        data["trail"] = raw_trail if args.plain else pack_trail(raw_trail)
     mods = {rel: read(os.path.join(args.dist, rel)).decode("utf-8") for rel in MODULES}
+    html = page_source(args.dist).replace('<script type="module" src="./play.mjs"></script>', "")
+    recipe_js, provider_js, loader_js = RECIPE_JS, PROVIDER_JS, MODULE_LOADER_JS
     if not args.plain:
         before = sum(len(v) for v in mods.values())
-        mods = {k: minify_js(v) for k, v in mods.items()}
+        style_m = re.search(r"<style>([\s\S]*?)</style>", html)
+        css_in = style_m.group(1) if style_m else None
+        mods, min_scripts, min_css = minify_assets(
+            mods, {"recipe": RECIPE_JS, "provider": PROVIDER_JS, "loader": MODULE_LOADER_JS}, css_in
+        )
+        recipe_js = min_scripts["recipe"]
+        provider_js = min_scripts["provider"]
+        loader_js = min_scripts["loader"]
+        if min_css is not None:
+            html = minify_html_style(html, min_css)
         after = sum(len(v) for v in mods.values())
         print("  modules minified: %s -> %s" % (human(before), human(after)))
-    tail = ('\n<script>window.__isaacModules = ' + json.dumps(mods) + ';</script>\n'
-            '<script>' + MODULE_LOADER_JS + '</script>')
-    html = page_source(args.dist).replace('<script type="module" src="./play.mjs"></script>', "")
+    head = ('<script>window.__isaacPortableData = ' + json.dumps(data, separators=(",", ":"), ensure_ascii=False) + ';</script>\n'
+            + catalogue_script(args) +
+            '<script>' + recipe_js + '\n' + provider_js + '</script>')
+    mods_json = json.dumps(mods, separators=(",", ":"), ensure_ascii=False).replace("</script", "<\\/script")
+    tail = ('\n<script>window.__isaacModules = ' + mods_json + ';</script>\n'
+            '<script>' + loader_js + '</script>')
     html = inject_at_end(inject_at_end(html, head), tail)
     with open(os.path.join(out_dir, "index.html"), "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
+    emit_offline_shell_files(out_dir)
     raw = a_len + b_len
     print("chunks: %d files in %s (%s on disk, %s raw)" % (n_a + n_b, data_dir, human(written[0]), human(raw)))
     print("  read whole, gzipped : %d x %s  (%s)" % (n_a, human(a_size), human(a_len)))
     print("  read by range, raw  : %d x %s  (%s)" % (n_b, human(b_size), human(b_len)))
     print("  page %s (%s) -- %s"
           % (os.path.join(out_dir, "index.html"), human(len(html.encode("utf-8"))),
-             "the modules and the boot trail (%d reads) are in it, nothing else is needed" % len(data["trail"])
+             "the modules and the boot trail (%d reads) are in it, nothing else is needed" % trail_count
              if "trail" in data else "the modules are in it and NO boot trail: archive prefetch uses file order"))
     print("  base URL: %s" % data["base"])
     if n_a + n_b > 64:
@@ -1488,10 +1939,13 @@ def main(argv=None) -> int:
                    help="windowed archives (version 0, archive.py repack --version 0) to ship as "
                         "window recipes: plain entry bytes plus losslessly coded 16-bit PCM, "
                         "rebuilt by the page (recipe.py, recipe.js); needs --window-gz")
+    p.add_argument("--recipe-vorbis", type=float, default=None,
+                   help="libvorbis quality for WAV entries inside --recipe windows (e.g. 4.0)")
     p.add_argument("--zopfli", action="store_true",
-                   help="compress the whole-read chunks with zopfli instead of gzip -9 -- the same "
-                        "gzip format the page already decodes, ~0.55 MB smaller, ~6 minutes slower "
-                        "to build (round 88)")
+                   help="compress the whole-read chunks with parallel zopfli instead of gzip -9 -- "
+                        "the same gzip format the page already decodes, ~0.6-0.8 MB smaller")
+    p.add_argument("--zopfli-iters", type=int, default=15,
+                   help="zopfli iteration count when --zopfli is set (default 15)")
     p.add_argument("--key-b64", help="scramble with this key instead of one derived from the sizes, so "
                                      "chunks that did not change keep the bytes already uploaded")
     p.add_argument("--key-of", help="take --key-b64 out of an earlier build's index.html")

@@ -71,7 +71,10 @@ def scan_lifted_sources(paths, continuations):
                     definitions.add((definition.group(1), definition.group(2)))
                     trampoline = RE_SPLIT_TRAMPOLINE.search(line)
                     if trampoline:
-                        split_trampolines[trampoline.group(1)] = definition.group(1)
+                        stem = trampoline.group(1)
+                        split_trampolines[stem] = definition.group(1)
+                        if stem.endswith("__lifted"):
+                            split_trampolines.setdefault(stem[:-len("__lifted")], definition.group(1))
                 elif part and part.group(1) in split_state:
                     current = (part.group(1), True)
                 if current is not None:
@@ -152,11 +155,9 @@ def main():
         fh.write('extern const uint32_t g_dva[G_NDISPATCH];\n')
         fh.write('extern const recomp_fn g_dfn[G_NDISPATCH];\n')
         fh.write('#define G_NBLOCK %du\n' % len(blocks))
-        if blocks:
-            fh.write('extern const uint32_t g_bva[G_NBLOCK];\n')
-            fh.write('extern const recomp_fn g_bfn[G_NBLOCK];\n')
         fh.write('int isaac_lifted_dispatch(uint32_t va, CpuState *restrict cpu);\n')
         fh.write('int isaac_lifted_dispatch_cached(uint32_t va, CpuState *restrict cpu);\n')
+        fh.write('int isaac_lifted_dispatch_ic(uint32_t va, CpuState *restrict cpu, uint32_t *ic_va, recomp_fn *ic_fn);\n')
         fh.write('int isaac_dispatch_return(uint32_t va, CpuState *restrict cpu);\n')
         fh.write('void isaac_guest_call(uint32_t va, CpuState *restrict cpu);\n')
         fh.write('void isaac_guest_longjmp(CpuState *restrict cpu);\n')
@@ -189,12 +190,61 @@ def main():
             fh.write(','.join(n for _, n in entries[i:i + 4]) + ',\n')
         fh.write('};\n\n')
         if blocks:
-            fh.write('const uint32_t g_bva[G_NBLOCK] = {\n')
-            for i in range(0, len(blocks), 8):
-                fh.write(','.join('0x%08xu' % v for v, _ in blocks[i:i + 8]) + ',\n')
-            fh.write('};\nconst recomp_fn g_bfn[G_NBLOCK] = {\n')
-            for i in range(0, len(blocks), 4):
-                fh.write(','.join(n for _, n in blocks[i:i + 4]) + ',\n')
+            if blocks[0][0] < TEXT_LO:
+                raise SystemExit("block target below TEXT_LO: %#x" % blocks[0][0])
+            dfn_idx = {name: i for i, (_, name) in enumerate(entries)}
+            extra_owners = sorted({name for _, name in blocks} - entry_names)
+            owner_map = dict(dfn_idx)
+            for name in extra_owners:
+                owner_map[name] = len(owner_map)
+
+            def _uleb(buf, v):
+                while True:
+                    b = v & 0x7f
+                    v >>= 7
+                    if v:
+                        buf.append(b | 0x80)
+                    else:
+                        buf.append(b)
+                        return
+
+            bva_enc = bytearray()
+            prev_off = 0
+            for v, _ in blocks:
+                cur_off = v - TEXT_LO
+                if cur_off < prev_off:
+                    raise SystemExit("blocks not sorted: %#x" % v)
+                _uleb(bva_enc, cur_off - prev_off)
+                prev_off = cur_off
+
+            bfn_rle = bytearray()
+            prev_oid = 0
+            bi = 0
+            nb = len(blocks)
+            while bi < nb:
+                oid = owner_map[blocks[bi][1]]
+                bj = bi + 1
+                while bj < nb and owner_map[blocks[bj][1]] == oid:
+                    bj += 1
+                d = oid - prev_oid
+                zz = (d << 1) if d >= 0 else (((-d) << 1) - 1)
+                _uleb(bfn_rle, zz)
+                _uleb(bfn_rle, bj - bi)
+                prev_oid = oid
+                bi = bj
+
+            fh.write('#define G_NBFN_EXTRA %du\n' % len(extra_owners))
+            if extra_owners:
+                fh.write('static const recomp_fn g_bfn_extra[G_NBFN_EXTRA] = {\n')
+                for i in range(0, len(extra_owners), 4):
+                    fh.write(','.join(extra_owners[i:i + 4]) + ',\n')
+                fh.write('};\n')
+            fh.write('static const uint8_t g_bva_enc[%du] = {\n' % len(bva_enc))
+            for i in range(0, len(bva_enc), 24):
+                fh.write(','.join(str(x) for x in bva_enc[i:i + 24]) + ',\n')
+            fh.write('};\nstatic const uint8_t g_bfn_rle[%du] = {\n' % len(bfn_rle))
+            for i in range(0, len(bfn_rle), 24):
+                fh.write(','.join(str(x) for x in bfn_rle[i:i + 24]) + ',\n')
             fh.write('};\n\n')
         fh.write('#define DPAGE_BITS %du\n#define DPAGE_COUNT %du\n' %
                  (DPAGE_BITS, len({(v - TEXT_LO) >> DPAGE_BITS for v, _ in entries})))
@@ -240,6 +290,22 @@ static void build_index(void) {
 }
 
 #if G_NBLOCK
+static inline uint32_t b_uleb(const uint8_t **p) {
+  uint32_t v = 0u, sh = 0u;
+  for (;;) {
+    uint8_t b = *(*p)++;
+    v |= (uint32_t)(b & 0x7fu) << sh;
+    if (!(b & 0x80u)) return v;
+    sh += 7u;
+  }
+}
+static inline recomp_fn bfn_from_oid(uint32_t oid) {
+#if G_NBFN_EXTRA
+  return oid < G_NDISPATCH ? g_dfn[oid] : g_bfn_extra[oid - G_NDISPATCH];
+#else
+  return g_dfn[oid];
+#endif
+}
 static void build_bindex(void) {
   size_t pages = ((size_t)(G_TEXT_HI - G_TEXT_LO) + (1u << BPAGE_BITS) - 1u) >> BPAGE_BITS;
   size_t directory_bytes = pages * sizeof(uint32_t);
@@ -254,11 +320,20 @@ static void build_bindex(void) {
   memset(g_bindex_pages, 0, directory_bytes);
   memset(g_bindex, 0xFF, leaf_bytes);
   uint32_t next_page = 1u << BPAGE_BITS;
+  const uint8_t *bp = g_bva_enc;
+  const uint8_t *rp = g_bfn_rle;
+  uint32_t off = 0u, oid = 0u, run_left = 0u;
   for (uint32_t i = 0; i < G_NBLOCK; ++i) {
-    uint32_t off = g_bva[i] - G_TEXT_LO;
+    off += b_uleb(&bp);
+    if (!run_left) {
+      uint32_t zz = b_uleb(&rp);
+      oid += (zz >> 1) ^ (0u - (zz & 1u));
+      run_left = b_uleb(&rp);
+    }
+    --run_left;
     uint32_t *page = &g_bindex_pages[off >> BPAGE_BITS];
     if (!*page) { *page = next_page; next_page += 1u << BPAGE_BITS; }
-    g_bindex[*page + (off & ((1u << BPAGE_BITS) - 1u))] = i;
+    g_bindex[*page + (off & ((1u << BPAGE_BITS) - 1u))] = oid;
   }
 }
 #endif
@@ -270,10 +345,10 @@ static int dispatch_block(uint32_t va, CpuState *restrict cpu) {
   if (!g_bindex) build_bindex();
   uint32_t off = va - G_TEXT_LO;
   if (off >= (uint32_t)(G_TEXT_HI - G_TEXT_LO)) return 0;
-  uint32_t bid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
-  if (bid == 0xFFFFFFFFu) return 0;
+  uint32_t oid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
+  if (oid == 0xFFFFFFFFu) return 0;
   g_reentry_eip = va;
-  g_bfn[bid](cpu);
+  bfn_from_oid(oid)(cpu);
   return 1;
 #else
   (void)va;
@@ -297,16 +372,28 @@ static uint32_t g_watch_va[8], g_watch_hits[8];
 static double *g_dtime;
 static double g_dself, g_dtotal;
 static int g_dtime_on = -1;
+static int g_dcensus_on = -1;
 /* Two-way cache in front of the paged index. Hits use the callable directly
  * instead of a dependent g_dfn[id] load, but still update the exact census.
  * Off while any dispatch mode (ISAAC_HEARTBEAT, ISAAC_DISPATCH_WATCH,
- * ISAAC_DISPATCH_TIME) is on. */
+ * ISAAC_DISPATCH_TIME, ISAAC_DISPATCH_CENSUS) is on. */
 #define DCACHE_BITS 14           /* 16384 sets x 24 bytes = 384 KiB on wasm32 */
 typedef struct { uint32_t va[2]; recomp_fn fn[2]; uint16_t id[2]; uint8_t next; } dcache_set;
 static dcache_set g_dcache[1u << DCACHE_BITS];
+/* Release 31 (Hog #3): L1/L2-friendly 64 KiB 2-way fast cache (no 84 KiB
+ * g_dcount RMW on hot calls) + 8 KiB direct-mapped block re-entry cache for
+ * recomp_run_pending continuations, paired with per-site monomorphic ICs. */
+#define FCACHE_BITS 12           /* 4096 sets x 16 bytes = 64 KiB on wasm32 */
+typedef struct { uint32_t va[2]; recomp_fn fn[2]; } fcache_set;
+static fcache_set g_fcache[1u << FCACHE_BITS];
+#define BCACHE_BITS 10           /* 1024 entries x 8 bytes = 8 KiB on wasm32 */
+typedef struct { uint32_t va; recomp_fn fn; } bcache_ent;
+static bcache_ent g_bcache[1u << BCACHE_BITS];
 static int g_dfast;      /* 1 once the modes are read and none is on */
 static uint32_t g_dchits, g_dcmiss;
 static inline uint32_t dcache_slot(uint32_t va) { return ((va >> 2) ^ (va >> 16)) & ((1u << DCACHE_BITS) - 1u); }
+static inline uint32_t fcache_slot(uint32_t va) { return ((va >> 2) ^ (va >> 14)) & ((1u << FCACHE_BITS) - 1u); }
+static inline uint32_t bcache_slot(uint32_t va) { return ((va >> 1) ^ (va >> 11)) & ((1u << BCACHE_BITS) - 1u); }
 static inline void dcache_fill(uint32_t va, uint16_t id, recomp_fn fn) {
   dcache_set *c = &g_dcache[dcache_slot(va)];
   unsigned w = c->next & 1u;
@@ -323,6 +410,57 @@ int isaac_lifted_dispatch_cached(uint32_t va, CpuState *restrict cpu) {
   ++g_dcalls; ++g_dchits;
   g_dcount[c->id[w]]++;
   c->fn[w](cpu);
+  return 1;
+}
+
+recomp_fn isaac_lifted_lookup(uint32_t va);
+int isaac_lifted_dispatch_ic(uint32_t va, CpuState *restrict cpu, uint32_t *ic_va, recomp_fn *ic_fn) {
+  if (__builtin_expect(!g_dfast || !va, 0)) {
+    if (!va) return 0;
+    int r = isaac_lifted_dispatch(va, cpu);
+    if (r && g_dfast && ic_va) {
+      recomp_fn f = isaac_lifted_lookup(va);
+      if (f) { *ic_va = va; *ic_fn = f; }
+    }
+    return r;
+  }
+  ++g_dcalls;
+  fcache_set *c = &g_fcache[fcache_slot(va)];
+  recomp_fn fn = NULL;
+  if (__builtin_expect(c->va[0] == va, 1)) {
+    fn = c->fn[0];
+  } else if (c->va[1] == va) {
+    fn = c->fn[1];
+  } else {
+    uint32_t off = va - G_TEXT_LO;
+    if (__builtin_expect(off >= (uint32_t)(G_TEXT_HI - G_TEXT_LO), 0)) return 0;
+    uint16_t id = g_index[g_index_pages[off >> DPAGE_BITS] + (off & ((1u << DPAGE_BITS) - 1u))];
+    if (__builtin_expect(id == 0xFFFFu, 0)) {
+#if G_NBLOCK
+      bcache_ent *bc = &g_bcache[bcache_slot(va)];
+      if (__builtin_expect(bc->va == va, 1)) {
+        g_reentry_eip = va;
+        bc->fn(cpu);
+        return 1;
+      }
+      if (!g_bindex) build_bindex();
+      uint32_t oid = g_bindex[g_bindex_pages[off >> BPAGE_BITS] + (off & ((1u << BPAGE_BITS) - 1u))];
+      if (oid == 0xFFFFFFFFu) return 0;
+      recomp_fn bfn = bfn_from_oid(oid);
+      bc->va = va; bc->fn = bfn;
+      g_reentry_eip = va;
+      bfn(cpu);
+      return 1;
+#else
+      return 0;
+#endif
+    }
+    fn = g_dfn[id];
+    c->va[1] = c->va[0]; c->fn[1] = c->fn[0];
+    c->va[0] = va;       c->fn[0] = fn;
+  }
+  if (ic_va) { *ic_va = va; *ic_fn = fn; }
+  fn(cpu);
   return 1;
 }
 
@@ -368,7 +506,11 @@ static __attribute__((noinline,cold)) int dispatch_entry_slow(uint32_t va, uint1
     g_dtime_on = (e && *e && *e != '0') ? 1 : 0;
     if (g_dtime_on) g_dtime = (double *)calloc(G_NDISPATCH, sizeof(double));
   }
-  if (!g_dfast && g_hb_every == 0 && g_watch_n == 0 && g_dtime_on == 0 && g_dcount) g_dfast = 1;
+  if (g_dcensus_on < 0) {
+    const char *e = getenv("ISAAC_DISPATCH_CENSUS");
+    g_dcensus_on = (e && *e && *e != '0') ? 1 : 0;
+  }
+  if (!g_dfast && g_hb_every == 0 && g_watch_n == 0 && g_dtime_on == 0 && g_dcensus_on == 0 && g_dcount) g_dfast = 1;
   if (g_dfast) dcache_fill(va, id, g_dfn[id]);
   if (g_dtime_on && g_dtime) {
     double t0 = emscripten_get_now();
@@ -426,6 +568,20 @@ void isaac_dispatch_report(void) {
   }
 }
 
+/* Resolve a function-entry VA to its lifted function pointer once the fast
+ * dispatch mode is active (0 when diagnostic modes are on or VA is not a
+ * function entry). Lets hot host->guest bridges (host_lua.c) skip the paged
+ * index walk on repeat calls to the same guest entry. */
+recomp_fn isaac_lifted_lookup(uint32_t va) {
+  if (!g_index) build_index();
+  if (!g_dfast) return NULL;
+  uint32_t off = va - G_TEXT_LO;
+  if (off >= (uint32_t)(G_TEXT_HI - G_TEXT_LO)) return NULL;
+  uint16_t id = g_index[g_index_pages[off >> DPAGE_BITS] + (off & ((1u << DPAGE_BITS) - 1u))];
+  if (id == 0xFFFFu) return NULL;
+  return g_dfn[id];
+}
+
 /* Return addresses resume mid-function, so the longjmp replay loop
  * prefers the block table; a VA that is simultaneously a function entry
  * and a call continuation must resume as a continuation. */
@@ -445,17 +601,7 @@ void isaac_guest_longjmp(CpuState *restrict cpu) {
   longjmp(g_guest_jmp, 1);
 }
 
-/* Round 14d: the tail-jump trampoline. The dispatch path above only calls;
- * a parked jump is run here, in the host entry's frame, so a chain of guest
- * jumps of any length costs a bounded number of native frames. Lifted call
- * sites carry the same check after every call. */
-static void isaac_guest_call_inner(uint32_t va, CpuState *restrict cpu) {
-  if (setjmp(g_guest_jmp) == 0) {
-    if (isaac_lifted_dispatch(va, cpu)) { recomp_run_pending(cpu); return; }
-    fprintf(stderr, "recomp: guest call to 0x%08x has no lifted function "
-                    "(%u entries cover the lifted set)\\n", va, G_NDISPATCH);
-    abort();
-  }
+static void isaac_guest_replay(CpuState *restrict cpu) {
   /* Resumed after a guest longjmp: cpu->EIP/ESP already restored.  Replay
    * the abandoned guest frames until the guest stack unwinds out of the
    * lifted image (drivers push a fake return address of 0). */
@@ -471,6 +617,33 @@ static void isaac_guest_call_inner(uint32_t va, CpuState *restrict cpu) {
   fprintf(stderr, "recomp: longjmp replay did not unwind in 2^20 frames "
                   "(EIP 0x%08x)\\n", cpu->EIP);
   abort();
+}
+
+/* Round 14d: the tail-jump trampoline. The dispatch path above only calls;
+ * a parked jump is run here, in the host entry's frame, so a chain of guest
+ * jumps of any length costs a bounded number of native frames. Lifted call
+ * sites carry the same check after every call. */
+static void isaac_guest_call_inner(uint32_t va, CpuState *restrict cpu) {
+  if (setjmp(g_guest_jmp) == 0) {
+    if (isaac_lifted_dispatch(va, cpu)) {
+      if (recomp_jmp_pending) recomp_run_pending(cpu);
+      return;
+    }
+    fprintf(stderr, "recomp: guest call to 0x%08x has no lifted function "
+                    "(%u entries cover the lifted set)\\n", va, G_NDISPATCH);
+    abort();
+  }
+  isaac_guest_replay(cpu);
+}
+
+static void isaac_guest_call_fn_inner(recomp_fn fn, CpuState *restrict cpu) {
+  if (setjmp(g_guest_jmp) == 0) {
+    ++g_dcalls;
+    fn(cpu);
+    if (recomp_jmp_pending) recomp_run_pending(cpu);
+    return;
+  }
+  isaac_guest_replay(cpu);
 }
 
 /* Nesting (round 24): a frame pump or a thread slice calls the guest from
@@ -494,6 +667,19 @@ void isaac_guest_call(uint32_t va, CpuState *restrict cpu) {
   g_guest_call_esp = cpu->ESP;
   isaac_guest_call_inner(va, cpu);
   memcpy(g_guest_jmp, saved, sizeof(jmp_buf));
+  g_guest_call_esp = esp_saved;
+}
+/* Direct call to an already-resolved lifted function. When saved_jmp is
+ * non-NULL, the caller already saved g_guest_jmp there (e.g. host_lua.c's
+ * call record) so we restore from it on return without a duplicate save. */
+void isaac_guest_call_fn(recomp_fn fn, CpuState *restrict cpu, const void *saved_jmp) {
+  jmp_buf local_saved;
+  const void *src = saved_jmp;
+  uint32_t esp_saved = g_guest_call_esp;
+  if (!src) { memcpy(local_saved, g_guest_jmp, sizeof(jmp_buf)); src = local_saved; }
+  g_guest_call_esp = cpu->ESP;
+  isaac_guest_call_fn_inner(fn, cpu);
+  memcpy(g_guest_jmp, src, sizeof(jmp_buf));
   g_guest_call_esp = esp_saved;
 }
 ''')

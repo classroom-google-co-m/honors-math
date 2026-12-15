@@ -65,12 +65,24 @@ function tintAtlas(img, ink) {
 // ---- the shared half: the game's own art, font and sounds -------------------
 // Both menus below draw with these. opts: { assetsUrl, readAsset(name), log,
 // audioContext() }. readAsset (round 70) is how a build with no server hands
-// over its own files.
-function menuAssets(opts) {
-  const { assetsUrl, readAsset } = opts;
-  const log = opts.log || (() => {});
+// over its own files. Callers sharing the same asset source share one decoded
+// copy of the sheets, tinted canvases and sounds instead of decoding four sets.
+const menuAssetsByUrl = new Map();
+const menuAssetsByReader = new WeakMap();
+function sharedMenuPool(assetsUrl, readAsset) {
+  const key = String(assetsUrl || '');
+  if (typeof readAsset === 'function') {
+    let byUrl = menuAssetsByReader.get(readAsset);
+    if (!byUrl) { byUrl = new Map(); menuAssetsByReader.set(readAsset, byUrl); }
+    if (!byUrl.has(key)) byUrl.set(key, createMenuAssetPool(assetsUrl, readAsset));
+    return byUrl.get(key);
+  }
+  if (!menuAssetsByUrl.has(key)) menuAssetsByUrl.set(key, createMenuAssetPool(assetsUrl, null));
+  return menuAssetsByUrl.get(key);
+}
+function createMenuAssetPool(assetsUrl, readAsset) {
   const A = { menu: null, sheet: null, paper: null, cursor: null, font: null, atlas: null, sounds: new Map() };
-  const st = { ready: false, loading: null };
+  const st = { ready: false, loading: null, soundsLoading: null };
 
   const fetchAsset = async (name, kind) => {
     let blob = null;
@@ -88,39 +100,52 @@ function menuAssets(opts) {
       if (kind === 'buffer') return r.arrayBuffer();
       blob = await r.blob();
     }
+    const url = URL.createObjectURL(blob);
     const img = new Image();
-    await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error(`${name}: not an image`)); img.src = URL.createObjectURL(blob); });
+    try {
+      await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error(`${name}: not an image`)); img.src = url; });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
     return img;
   };
-  const load = () => {
-    if (st.loading) return st.loading;
-    st.loading = (async () => {
-      A.menu = await fetchAsset('menu.json', 'json');
-      [A.sheet, A.paper, A.cursor, A.atlasImg] = await Promise.all([
-        fetchAsset(A.menu.sheet, 'image'), fetchAsset(A.menu.paper, 'image'), fetchAsset(A.menu.cursor, 'image'), fetchAsset(A.menu.font.png, 'image')]);
-      A.font = parseBmfont(await fetchAsset(A.menu.font.fnt, 'buffer'));
-      A.atlas = tintAtlas(A.atlasImg, A.menu.colours.ink);
-      A.atlasLight = tintAtlas(A.atlasImg, [140, 120, 120]);
-      A.atlasWhite = tintAtlas(A.atlasImg, [255, 255, 255]);
-      // the hint papers' blank sheet (a build without it simply has no tags)
-      if (A.menu.widget) { try { A.widget = await fetchAsset(A.menu.widget, 'image'); } catch (e) { log(`[menu] ${e.message}`); } }
-      st.ready = true;
-      // the sounds decode lazily on the first open (the AudioContext exists once the engine runs)
-      const ctx = opts.audioContext && opts.audioContext();
-      if (ctx) {
-        for (const [role, file] of Object.entries(A.menu.sounds)) {
-          try { A.sounds.set(role, await ctx.decodeAudioData(await fetchAsset(file, 'buffer'))); } catch (e) { log(`[menu] sound ${file}: ${e.message}`); }
-        }
+  const loadSounds = (audioContext, log) => {
+    if (!A.menu || !A.menu.sounds || A.sounds.size > 0 || st.soundsLoading) return st.soundsLoading || Promise.resolve();
+    const ctx = audioContext && audioContext();
+    if (!ctx) return Promise.resolve();
+    st.soundsLoading = (async () => {
+      for (const [role, file] of Object.entries(A.menu.sounds)) {
+        try { A.sounds.set(role, await ctx.decodeAudioData(await fetchAsset(file, 'buffer'))); } catch (e) { log(`[menu] sound ${file}: ${e.message}`); }
       }
-    })().catch((e) => { log(`[menu] assets: ${e.message}`); st.loading = null; throw e; });
-    return st.loading;
+    })().finally(() => { st.soundsLoading = null; });
+    return st.soundsLoading;
   };
-  const play = (role) => {
-    try {
-      const ctx = opts.audioContext && opts.audioContext(), buf = A.sounds.get(role);
-      if (!ctx || !buf) return;
-      const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination); src.start();
-    } catch (e) { /* sound is decoration */ }
+  const load = (audioContext, log) => {
+    if (!st.loading) {
+      st.loading = (async () => {
+        A.menu = await fetchAsset('menu.json', 'json');
+        [A.sheet, A.paper, A.cursor, A.atlasImg] = await Promise.all([
+          fetchAsset(A.menu.sheet, 'image'), fetchAsset(A.menu.paper, 'image'), fetchAsset(A.menu.cursor, 'image'), fetchAsset(A.menu.font.png, 'image')]);
+        A.font = parseBmfont(await fetchAsset(A.menu.font.fnt, 'buffer'));
+        A.atlas = tintAtlas(A.atlasImg, A.menu.colours.ink);
+        A.atlasLight = tintAtlas(A.atlasImg, [140, 120, 120]);
+        A.atlasWhite = tintAtlas(A.atlasImg, [255, 255, 255]);
+        // the hint papers' blank sheet (a build without it simply has no tags)
+        if (A.menu.widget) { try { A.widget = await fetchAsset(A.menu.widget, 'image'); } catch (e) { log(`[menu] ${e.message}`); } }
+        // Repentance+ Steam Online Lobby cards & 36 character portraits (R37 #28)
+        if (A.menu.online && A.menu.online.sheet && A.menu.online.chars) {
+          try {
+            [A.onlineSheet, A.onlineChars] = await Promise.all([
+              fetchAsset(A.menu.online.sheet, 'image'),
+              fetchAsset(A.menu.online.chars, 'image'),
+            ]);
+          } catch (e) { log(`[menu] online art: ${e.message}`); }
+        }
+        st.ready = true;
+      })().catch((e) => { log(`[menu] assets: ${e.message}`); st.loading = null; throw e; });
+    }
+    // the sounds decode lazily on the first open (the AudioContext exists once the engine runs)
+    return st.loading.then(() => loadSounds(audioContext, log));
   };
   // text in the font at game scale: returns the width drawn (game px)
   const measure = (text) => { let w = 0, prev = null; for (const ch of text) { const c = A.font.chars.get(ch.codePointAt(0)); if (!c) { w += 6; prev = null; continue; } if (prev !== null) w += A.font.kern.get(prev * 4294967296 + ch.codePointAt(0)) || 0; w += c.xa; prev = ch.codePointAt(0); } return w; };
@@ -153,15 +178,35 @@ function menuAssets(opts) {
     ctx.imageSmoothingEnabled = false;
     return { el, ctx };
   };
+  return { A, st, load, loadSounds, measure, drawText, clip, surface };
+}
+function menuAssets(opts) {
+  const log = opts.log || (() => {});
+  const pool = sharedMenuPool(opts.assetsUrl, opts.readAsset);
+  const { A, st, measure, drawText, clip, surface } = pool;
+  const load = () => pool.load(opts.audioContext, log);
+  const play = (role) => {
+    try {
+      const ctx = opts.audioContext && opts.audioContext();
+      if (!ctx) return;
+      const buf = A.sounds.get(role);
+      if (!buf) { if (st.ready) pool.loadSounds(opts.audioContext, log); return; }
+      const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination);
+      src.onended = () => { try { src.disconnect(); } catch {} };
+      src.start();
+    } catch (e) { /* sound is decoration */ }
+  };
   return { A, load, play, measure, drawText, clip, surface, isReady: () => st.ready };
 }
+
+export function acquireMenuAssets(opts) { return menuAssets(opts); }
 
 export function createEditFileMenu(opts) {
   // opts: { stage, canvas, assetsUrl, readAsset(name), audioContext(), actions: { export(slot), import(slot), delete(slot) }, injectKey(name, down), log }
   // readAsset (round 70) is how a build with no server hands over its own files
   const { stage, canvas, assetsUrl, readAsset, actions, injectKey } = opts;
   const log = opts.log || (() => {});
-  const state = { open: false, slot: 0, cursor: 0, message: null, fps: null, speed: null, fpsOn: false, closing: false, creditOn: false, confirm: false };
+  const state = { open: false, slot: 0, cursor: 0, message: null, fps: null, speed: null, fpsText: '', fpsOn: false, closing: false, creditOn: false, confirm: false };
   const M = menuAssets(opts);
   const { A, load, play, measure, drawText } = M;
   // Off on every load. N flips it for this visit only: it used to be remembered,
@@ -206,8 +251,8 @@ export function createEditFileMenu(opts) {
   // the FPS readout is a key, not a setting: N flips it (play.mjs), this browser remembers it
   const toggleFps = () => {
     state.fpsOn = !state.fpsOn;
-    fpsEl.hidden = !state.fpsOn;
-    if (state.fpsOn && !M.isReady()) load().then(() => { fpsEl.hidden = !state.fpsOn; drawFps(); }).catch(() => {});
+    if (fpsEl.hidden === state.fpsOn) fpsEl.hidden = !state.fpsOn;
+    if (state.fpsOn && !M.isReady()) load().then(() => { if (fpsEl.hidden === state.fpsOn) fpsEl.hidden = !state.fpsOn; if (state.fpsOn) drawFps(); }).catch(() => {});
     else if (state.fpsOn) drawFps();
     return state.fpsOn;
   };
@@ -243,15 +288,18 @@ export function createEditFileMenu(opts) {
     if (state.confirm) drawText(g, 'THERE IS NO UNDO', px + (sw - measure('THERE IS NO UNDO')) / 2, top + 2 * lineH + 10, A.atlas);
     else if (state.message) drawText(g, state.message, px + (sw - measure(state.message)) / 2, py + sh - 24, A.atlas);
   };
+  let fpsCtx = null;
   const drawFps = () => {
     if (!M.isReady()) return;
-    const gg = fpsEl.getContext('2d');
+    const text = state.fps == null ? '' : readoutText(state.fps, state.speed);
+    if (text === state.fpsText) return;
+    state.fpsText = text;
+    const gg = fpsCtx || (fpsCtx = fpsEl.getContext('2d'));
     gg.imageSmoothingEnabled = false;
     gg.clearRect(0, 0, fpsEl.width, fpsEl.height);
-    if (state.fps == null) return;
+    if (!text) return;
     // the number (and the game's speed when it runs slow), white, in the game's font, a dark shadow a
     // pixel down-right for the light rooms
-    const text = readoutText(state.fps, state.speed);
     drawText(gg, text, 3, 3, A.atlas);
     drawText(gg, text, 2, 2, A.atlasWhite);
   };
@@ -413,7 +461,12 @@ export function createEditFileMenu(opts) {
     current: () => rows()[state.cursor] || null,
     confirming: () => state.confirm,
     hit, tapRow, back,
-    setFps: (fps, speed = null) => { state.fps = fps; state.speed = speed; if (state.fpsOn) { if (!M.isReady()) load().then(() => { fpsEl.hidden = false; drawFps(); }).catch(() => {}); else { fpsEl.hidden = false; drawFps(); } } },
+    setFps: (fps, speed = null) => {
+      state.fps = fps; state.speed = speed;
+      if (!state.fpsOn) return;
+      if (!M.isReady()) load().then(() => { if (!state.fpsOn) return; if (fpsEl.hidden) fpsEl.hidden = false; drawFps(); }).catch(() => {});
+      else { if (fpsEl.hidden) fpsEl.hidden = false; drawFps(); }
+    },
     // the screen the engine is on, so the credit knows whether to be there
     setScreen,
     creditShown: () => state.creditOn,
@@ -450,14 +503,16 @@ export function createMenuTag(opts) {
   const { A, load, measure, drawText } = M;
   const { el, ctx } = M.surface(opts.stage, opts.id || 'menu-tag', GAME_W * SCALE, GAME_H * SCALE);
   const st = { shown: false, key: '' };
-  const rect = () => { const [w, h] = A.menu && A.menu.rects.widget ? A.menu.rects.widget.slice(2) : [144, 96]; return { x: opts.at[0], y: opts.at[1], w, h }; };
+  const atPos = () => (typeof opts.at === 'function' ? opts.at() : opts.at);
+  const rect = () => { const [w, h] = A.menu && A.menu.rects.widget ? A.menu.rects.widget.slice(2) : [144, 96]; const [x, y] = atPos(); return { x, y, w, h }; };
   const draw = () => {
-    if (!st.shown || !M.isReady() || !A.widget) { el.hidden = true; return; }
-    const lines = opts.lines(), key = lines.join('|');
-    el.hidden = false;
+    if (!st.shown || !M.isReady() || !A.widget) { if (!el.hidden) el.hidden = true; return; }
+    const [x, y] = atPos();
+    const lines = opts.lines(), key = `${x}:${y}|${lines.join('|')}`;
+    if (el.hidden) el.hidden = false;
     if (key === st.key) return;
     st.key = key;
-    const [sx, sy, sw, sh] = A.menu.rects.widget, [x, y] = opts.at;
+    const [sx, sy, sw, sh] = A.menu.rects.widget;
     ctx.clearRect(0, 0, el.width, el.height);
     ctx.drawImage(A.widget, sx, sy, sw, sh, x * SCALE, y * SCALE, sw * SCALE, sh * SCALE);
     // The paper leans (its top edge climbs 20 px over 120) and its face is about
@@ -475,11 +530,14 @@ export function createMenuTag(opts) {
   return {
     // the screen the engine is on; `when(id)` decides
     setShown(on) {
-      st.shown = !!on;
+      const next = !!on;
+      if (!next && !st.shown) return;
+      st.shown = next;
       if (st.shown && !M.isReady()) { load().then(draw).catch(() => {}); return; }
       draw();
     },
     hit: (gx, gy) => st.shown && !el.hidden && gx >= rect().x && gx < rect().x + rect().w && gy >= rect().y && gy < rect().y + rect().h,
+    play: (role) => M.play(role),
     element: el,
   };
 }
@@ -750,6 +808,15 @@ export function saveFileKind(bytes) {
   return null;
 }
 
+// Saved suspended-run files (gamestate*.dat / rep+rerunstate*.dat) vs persistent
+// save progress (persistentgamedata*.dat, save_backups/*, options.ini). Used by
+// the crash recovery button (issue #31) so a corrupt modded run can be cleared
+// without losing persistent save progress.
+export function isRunSaveKey(key, src = '') {
+  const name = String(src || key || '').replace(/\\/g, '/');
+  return /(^|\/)(rep_)?(gamestate|rep\+rerunstate|rerunstate)\d*\.dat$/i.test(name);
+}
+
 // options.ini, one option: its value as the file has it (the last line that sets
 // it, as a reader that takes each line in turn ends up with), or null.
 const iniLine = (name) => new RegExp(`^[ \\t]*${name}[ \\t]*=[ \\t]*([^\\r\\n]*?)[ \\t]*$`, 'gm');
@@ -776,4 +843,225 @@ export function setIniOption(text, name, value) {
     return `${before}${/\n$/.test(before) ? '' : nl}${line}${nl}${src.slice(at)}`;
   }
   return `${src}${src && !/\n$/.test(src) ? nl : ''}${line}${nl}`;
+}
+
+// ---- crash report GitHub issue link (Release 30c) ------------------------------
+export const CRASH_ISSUE_REPO_URL = 'https://github.com/chiikabu/the-browsing-of-isaac/issues/new';
+export const CRASH_ISSUE_MAX_URL = 7200;
+
+const CRASH_STOP_RE = /\[isaac\]\[(?:crt|TRAP|c\+\+|k32)\]|\[isaac\]\[heap\] (?:OUT OF MEMORY|double free)|\[isaac\] =+ STOPPING|\[isaac\] reason:|\bnot found in (?!the XInput DLL\b)|Unable to interpret GL_VERSION|No provider of|^\s*TRAP in |RESULT:\s*(?:aborted|main trapped|boot trapped)|Aborted\(|lazy (?:read|pread) FAILED|module instantiation failed/i;
+const CRASH_SUMMARY_RE = /^\[isaac\]\[(?:dispatch|heap|gl|web-gl|audio|mod|va_ring)\]|^\[mods\]|^\s*frames presented:/i;
+const CRASH_NOISE_RE = /^\[isaac\]\[(?:fastpath|audio-web|threads|input|profile|stub)\]|^\[isaac\]\s+\d+ x |stub report|^\s+\d+ x sub_/;
+
+function sanitizeOneLine(s, maxLen = 200) {
+  const clean = String(s == null ? '' : s)
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  return maxLen > 3 ? `${clean.slice(0, maxLen - 3).trimEnd()}...` : clean.slice(0, maxLen);
+}
+
+function sanitizePageUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'unknown';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return `${u.origin}${u.pathname}`;
+    if (u.protocol === 'file:') return 'file://<local>';
+    return u.protocol.replace(/:$/, '') || 'unknown';
+  } catch {
+    return sanitizeOneLine(s.split(/[?#]/)[0], 120) || 'unknown';
+  }
+}
+
+function escapeFence(s) {
+  return String(s).replace(/```/g, '` ` `').replace(/\r\n?/g, '\n');
+}
+
+function pickStopLine(logs) {
+  for (const raw of logs) {
+    const line = String(raw || '').trim();
+    if (CRASH_STOP_RE.test(line)) return line;
+  }
+  return '';
+}
+
+function formatModList(mods) {
+  if (!Array.isArray(mods) || !mods.length) return 'None';
+  const names = mods.map((m) => {
+    if (typeof m === 'string') return sanitizeOneLine(m, 64);
+    const name = sanitizeOneLine(m && (m.name || m.id || m.dir), 64);
+    const id = sanitizeOneLine(m && (m.id || m.dir), 48);
+    const ver = sanitizeOneLine(m && m.version, 20);
+    if (!name) return '';
+    const tag = id && id.toLowerCase() !== name.toLowerCase() ? ` (${id})` : '';
+    return `${name}${ver ? ` v${ver}` : ''}${tag}`;
+  }).filter(Boolean);
+  return names.length ? names.join(', ') : 'None';
+}
+
+function prioritizeCrashLogs(logs) {
+  if (!Array.isArray(logs) || !logs.length) return [];
+  const all = logs.map((l) => String(l == null ? '' : l));
+  const firstStop = all.findIndex((l) => CRASH_STOP_RE.test(l));
+  let lastStop = -1;
+  for (let i = all.length - 1; i >= 0; i--) if (CRASH_STOP_RE.test(all[i])) { lastStop = i; break; }
+  const picked = [];
+  const seen = new Set();
+  const add = (idx) => {
+    if (idx < 0 || idx >= all.length || seen.has(idx)) return;
+    seen.add(idx);
+    picked.push(idx);
+  };
+  if (firstStop >= 0) {
+    for (let i = Math.max(0, firstStop - 18); i < firstStop; i++) add(i);
+    let stopAdded = 0;
+    for (let i = firstStop; i < all.length && stopAdded < 28; i++) {
+      if (CRASH_STOP_RE.test(all[i]) || !CRASH_NOISE_RE.test(all[i])) { add(i); stopAdded++; }
+    }
+    if (lastStop > firstStop + 28) {
+      for (let i = Math.max(firstStop, lastStop - 12); i <= Math.min(all.length - 1, lastStop + 12); i++) {
+        if (CRASH_STOP_RE.test(all[i]) || !CRASH_NOISE_RE.test(all[i])) add(i);
+      }
+    }
+    let summaryAdded = 0;
+    for (let i = firstStop; i < all.length && summaryAdded < 8; i++) {
+      if (CRASH_SUMMARY_RE.test(all[i])) { add(i); summaryAdded++; }
+    }
+  }
+  for (let i = Math.max(0, all.length - 16); i < all.length; i++) add(i);
+  picked.sort((a, b) => a - b);
+  return picked.map((i) => all[i]);
+}
+
+// Build a prefilled GitHub new-issue URL for a crash, guaranteed <= maxUrl chars
+// after URL encoding (never triggers HTTP 414 Request-URI Too Long).
+export function buildCrashIssueUrl(opts) {
+  const o = opts || {};
+  const baseUrl = o.repoUrl || CRASH_ISSUE_REPO_URL;
+  const maxUrl = Math.max(256, Number(o.maxUrl) || CRASH_ISSUE_MAX_URL);
+  const logs = Array.isArray(o.logs) ? o.logs.map((l) => String(l == null ? '' : l)) : [];
+  const stopLine = pickStopLine(logs);
+  const errTitle = sanitizeOneLine(o.errorTitle || 'Crash', 120);
+  const errText = sanitizeOneLine(o.errorText || '', 260);
+  const genericText = !errText || /^main returned \d+$/i.test(errText) || /^RESULT:\s*aborted$/i.test(errText);
+  const rawHead = (!genericText ? errText : (stopLine || errText || errTitle)) || 'Unexpected crash';
+  const cleanHead = sanitizeOneLine(rawHead, 92);
+  let issueTitle = /^crash\s*:/i.test(cleanHead) ? cleanHead : `Crash: ${cleanHead}`;
+  if (issueTitle.length > 100) issueTitle = `${issueTitle.slice(0, 97).trimEnd()}...`;
+
+  const page = sanitizePageUrl(o.pageUrl);
+  const build = sanitizeOneLine(o.build || '', 120);
+  let ua = sanitizeOneLine(o.userAgent || '', 220);
+  const deviceParts = [];
+  if (o.device) deviceParts.push(sanitizeOneLine(o.device, 32));
+  if (o.viewport) deviceParts.push(sanitizeOneLine(o.viewport, 32));
+  if (o.deviceMemory) deviceParts.push(`${o.deviceMemory} GB RAM`);
+  if (o.cores) deviceParts.push(`${o.cores} cores`);
+  const gpu = sanitizeOneLine(o.gpu && o.gpu !== 'gpu?' ? o.gpu : '', 120);
+  const frame = Number.isFinite(Number(o.frame)) && Number(o.frame) > 0 ? Math.floor(Number(o.frame)) : 0;
+  let modsStr = formatModList(o.mods);
+  let msgStr = errText;
+  let stopStr = stopLine && sanitizeOneLine(stopLine, 220) !== msgStr ? sanitizeOneLine(stopLine, 220) : '';
+
+  const truncNote = '\n> _Log truncated to fit GitHub\'s URL limit. Full log copied to clipboard if you\'d like to attach/paste more._';
+
+  const makeBody = (logText, truncated) => {
+    const summary = [`### Crash Summary`, `- **Headline:** ${errTitle}`];
+    if (msgStr) summary.push(`- **Error:** \`${msgStr.replace(/`/g, '\'')}\``);
+    if (stopStr) summary.push(`- **Stop / Trap:** \`${stopStr.replace(/`/g, '\'')}\``);
+
+    const env = [`### Environment`, `- **Page:** \`${page}\``];
+    if (build) env.push(`- **Build:** \`${build}\``);
+    if (ua) env.push(`- **Browser:** ${ua}`);
+    if (deviceParts.length) env.push(`- **Device:** ${deviceParts.join(', ')}`);
+    if (gpu) env.push(`- **GPU:** ${gpu}`);
+    if (frame) env.push(`- **Frame:** ${frame}`);
+    env.push(`- **Enabled mods:** ${modsStr}`);
+
+    const steps = [
+      '### Steps to Reproduce',
+      '<!-- Optional: what room, boss, item, or action triggered this? -->',
+      '1. ',
+    ];
+    const logBlock = logText
+      ? ['### Crash Log', '```text', escapeFence(logText), '```' + (truncated ? truncNote : '')]
+      : ['### Crash Log', '_No log lines captured._' + (truncated ? truncNote : '')];
+    return `${summary.join('\n')}\n\n${env.join('\n')}\n\n${steps.join('\n')}\n\n${logBlock.join('\n')}\n`;
+  };
+
+  const encode = (t, b) => {
+    const q = new URLSearchParams({ labels: 'bug', title: t, body: b });
+    return `${baseUrl}?${q.toString()}`;
+  };
+
+  const fullText = logs.join('\n');
+  if (fullText) {
+    const fullBody = makeBody(fullText, false);
+    const fullUrl = encode(issueTitle, fullBody);
+    if (fullUrl.length <= maxUrl) {
+      return { url: fullUrl, title: issueTitle, body: fullBody, truncated: false };
+    }
+  } else {
+    const emptyBody = makeBody('', false);
+    const emptyUrl = encode(issueTitle, emptyBody);
+    if (emptyUrl.length <= maxUrl) {
+      return { url: emptyUrl, title: issueTitle, body: emptyBody, truncated: false };
+    }
+  }
+
+  // Fit prioritized excerpt within maxUrl using exact encoded URL length binary search.
+  const prioText = prioritizeCrashLogs(logs).join('\n');
+  const fitText = (text, truncated) => {
+    let lo = 0, hi = text.length, best = '';
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      // Keep the tail of the prioritized excerpt so the stop/trap + final lines always survive,
+      // or prefer the start when stop is near the top; since prioritizeCrashLogs puts stop + tail
+      // tightly together, taking from start up to mid preserves the crash cause first.
+      let slice = text.slice(0, mid);
+      if (mid < text.length) {
+        const nl = slice.lastIndexOf('\n');
+        if (nl > mid * 0.6) slice = slice.slice(0, nl);
+      }
+      const u = encode(issueTitle, makeBody(slice, truncated));
+      if (u.length <= maxUrl) { best = slice; lo = mid + 1; } else hi = mid - 1;
+    }
+    return best;
+  };
+
+  // First verify whether even an empty log with truncation note fits; if not, trim env fields.
+  const trimToFit = () => {
+    if (encode(issueTitle, makeBody('', true)).length <= maxUrl) return;
+    modsStr = sanitizeOneLine(modsStr, 120);
+    if (encode(issueTitle, makeBody('', true)).length <= maxUrl) return;
+    ua = sanitizeOneLine(ua, 80);
+    msgStr = sanitizeOneLine(msgStr, 100);
+    stopStr = '';
+    if (encode(issueTitle, makeBody('', true)).length <= maxUrl) return;
+    issueTitle = sanitizeOneLine(issueTitle, 64);
+  };
+  trimToFit();
+
+  const kept = prioText ? fitText(prioText, true) : '';
+  let body = makeBody(kept, logs.length > 0);
+  let url = encode(issueTitle, body);
+  // Final hard safety net if maxUrl was extremely small
+  if (url.length > maxUrl) {
+    body = makeBody('', true);
+    url = encode(issueTitle, body);
+    if (url.length > maxUrl) {
+      let lo = 0, hi = body.length, bestBody = '';
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const cand = body.slice(0, mid);
+        if (encode(issueTitle, cand).length <= maxUrl) { bestBody = cand; lo = mid + 1; } else hi = mid - 1;
+      }
+      body = bestBody;
+      url = encode(issueTitle, body);
+    }
+  }
+  return { url, title: issueTitle, body, truncated: logs.length > 0 };
 }

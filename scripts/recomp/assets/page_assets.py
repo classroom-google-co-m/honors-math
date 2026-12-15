@@ -23,8 +23,11 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -510,6 +513,91 @@ def build_browser(bundle_dir: str, out_dir: str) -> tuple[dict[str, bytes], dict
             ar.close()
 
 
+ONLINE_ANM2 = "gfx/ui/main menu/onlinelobby.anm2"
+ONLINE_LOBBY_PNG = "gfx/ui/main menu/online_lobby.png"
+ONLINE_CHARS_PNG = "gfx/ui/main menu/OnlineLobbyCharacters.png"
+# Compact sprite atlas cropped from Repentance+'s native online_lobby.png:
+# (dest_x, dest_y, src_x, src_y, w, h)
+ONLINE_CROPS = {
+    "card": (0, 0, 0, 208, 96, 96),
+    "ready": (96, 0, 96, 240, 96, 64),
+    "p1": (192, 0, 96, 208, 32, 16),
+    "p2": (192, 16, 96, 224, 32, 16),
+    "p3": (192, 32, 128, 208, 32, 16),
+    "p4": (192, 48, 128, 224, 32, 16),
+    "arrowL": (96, 64, 288, 32, 16, 32),
+    "arrowR": (112, 64, 304, 32, 16, 32),
+    "swap": (128, 64, 384, 32, 32, 32),
+    "bar1": (160, 64, 320, 64, 16, 16),
+    "bar2": (176, 64, 336, 64, 16, 16),
+    "bar3": (192, 64, 352, 64, 16, 16),
+    "readyBig": (0, 96, 192, 256, 176, 48),
+    "back": (176, 96, 208, 424, 64, 64),
+}
+
+
+def build_online(bundle_dir: str, out_dir: str) -> tuple[dict[str, bytes], dict | None]:
+    """Repentance+ Steam Online Lobby sprites & all 36 character portraits (R37 #28)."""
+    import xml.etree.ElementTree as ET
+    from PIL import Image
+    read, opened = _hud_reader(bundle_dir)
+    try:
+        anm2 = read(ONLINE_ANM2)
+        lobby_raw = read(ONLINE_LOBBY_PNG)
+        chars_raw = read(ONLINE_CHARS_PNG)
+        if not (anm2 and lobby_raw and chars_raw):
+            return {}, None
+        src_lobby = Image.open(io.BytesIO(lobby_raw)).convert("RGBA")
+        atlas = Image.new("RGBA", (240, 160), (0, 0, 0, 0))
+        rects: dict[str, list[int]] = {}
+        for name, (dx, dy, sx, sy, w, h) in ONLINE_CROPS.items():
+            if sx + w <= src_lobby.width and sy + h <= src_lobby.height:
+                atlas.alpha_composite(src_lobby.crop((sx, sy, sx + w, sy + h)), (dx, dy))
+                rects[name] = [dx, dy, w, h]
+        buf_lobby = io.BytesIO()
+        atlas.save(buf_lobby, format="PNG", optimize=True)
+        # Re-save character portraits sheet cleanly optimized (lossless)
+        chars_im = Image.open(io.BytesIO(chars_raw)).convert("RGBA")
+        buf_chars = io.BytesIO()
+        chars_im.save(buf_chars, format="PNG", optimize=True)
+        chars_bytes = buf_chars.getvalue() if len(buf_chars.getvalue()) < len(chars_raw) else chars_raw
+
+        # Parse exact 36 character frame crops + pivots from onlinelobby.anm2 PlayerInfo
+        root = ET.fromstring(anm2)
+        char_frames: list[list[int]] = []
+        layers = {l.get("Id"): l.get("Name") for l in root.findall(".//Layer")}
+        for anim in root.findall(".//Animation"):
+            if anim.get("Name") != "PlayerInfo":
+                continue
+            for la in anim.findall(".//LayerAnimation"):
+                if layers.get(la.get("LayerId")) != "Player_Character":
+                    continue
+                for fr in la.findall("Frame"):
+                    char_frames.append([
+                        int(fr.get("XCrop") or 0), int(fr.get("YCrop") or 0),
+                        int(fr.get("Width") or 0), int(fr.get("Height") or 0),
+                        int(fr.get("XPivot") or 0), int(fr.get("YPivot") or 0),
+                    ])
+        written = {
+            "online_lobby.png": buf_lobby.getvalue(),
+            "online_chars.png": chars_bytes,
+        }
+        os.makedirs(out_dir, exist_ok=True)
+        for fname, data in written.items():
+            with open(os.path.join(out_dir, fname), "wb") as f:
+                f.write(data)
+        meta = {
+            "sheet": "online_lobby.png",
+            "chars": "online_chars.png",
+            "rects": rects,
+            "charFrames": char_frames,
+        }
+        return written, meta
+    finally:
+        for ar in opened:
+            ar.close()
+
+
 def entry_bytes(ar: A.Archive, path: str) -> bytes:
     e = ar.by_key.get(A.key_of(A.resource_key(path)))
     if e is None:
@@ -519,6 +607,38 @@ def entry_bytes(ar: A.Archive, path: str) -> bytes:
 
 def sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
+
+
+def _find_ffmpeg() -> str | None:
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    local = os.path.join(os.path.expanduser("~"), ".local", "bin", "ffmpeg" + (".exe" if os.name == "nt" else ""))
+    return local if os.path.isfile(local) else None
+
+
+def encode_menu_sound_mp3(wav_bytes: bytes, ffmpeg: str | None = None) -> bytes | None:
+    """Encode a menu WAV to deterministic universal MP3 VBR -q:a 4 (LAME gapless).
+    Returns MP3 bytes when smaller than wav_bytes, else None (caller keeps WAV)."""
+    ff = ffmpeg or _find_ffmpeg()
+    if not ff:
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in.wav")
+        dst = os.path.join(td, "out.mp3")
+        with open(src, "wb") as f:
+            f.write(wav_bytes)
+        r = subprocess.run(
+            [ff, "-y", "-loglevel", "error", "-i", src,
+             "-map_metadata", "-1", "-id3v2_version", "0", "-write_xing", "1",
+             "-c:a", "libmp3lame", "-q:a", "4", dst],
+            capture_output=True,
+        )
+        if r.returncode != 0 or not os.path.isfile(dst):
+            return None
+        with open(dst, "rb") as f:
+            mp3 = f.read()
+        return mp3 if 0 < len(mp3) < len(wav_bytes) else None
 
 
 def build(bundle_dir: str, quiet: bool = False) -> dict:
@@ -572,15 +692,31 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
                   % (ARCHIVE, r["entries"], r["size"], r["passthrough"], r["encoded"]))
     elif not quiet:
         print("page-assets: %s already carries the EDIT FILE sheet" % ARCHIVE)
-    # the page's files
+    # the page's files (encode the 7 menu WAV sounds to universal MP3 VBR -q:a 4 when ffmpeg is available)
     written = {}
+    sound_files = {}
+    ffmpeg = _find_ffmpeg()
     files = dict(EXTRACT)
     raw[SHEET] = patched
     for key, name in files.items():
         data = raw[key]
-        with open(os.path.join(out_dir, name), "wb") as f:
+        out_name = name
+        if name.endswith(".wav"):
+            mp3 = encode_menu_sound_mp3(data, ffmpeg=ffmpeg)
+            if mp3 is not None:
+                out_name = name[:-4] + ".mp3"
+                data = mp3
+                stale = os.path.join(out_dir, name)
+                if os.path.isfile(stale):
+                    os.unlink(stale)
+            else:
+                stale = os.path.join(out_dir, name[:-4] + ".mp3")
+                if os.path.isfile(stale):
+                    os.unlink(stale)
+            sound_files[name] = out_name
+        with open(os.path.join(out_dir, out_name), "wb") as f:
             f.write(data)
-        written[name] = data
+        written[out_name] = data
     with A.Archive(base) as br:
         for key, name in BASE_EXTRACT.items():
             data = entry_bytes(br, key)
@@ -590,6 +726,9 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
     written.update(build_hud(bundle_dir, out_dir))
     browser_files, browser = build_browser(bundle_dir, out_dir)
     written.update(browser_files)
+    online_files, online = build_online(bundle_dir, out_dir)
+    written.update(online_files)
+    snd = lambda wav_name: sound_files.get(wav_name, wav_name)
     menu = {
         "format": "isaac-page-assets-1",
         "sheet": "saveselectmenu.png", "paper": "seedunlockpaper.png", "cursor": "cursor.png", "widget": "seedwidget.png",
@@ -599,8 +738,8 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
                   "cursor": list(CURSOR), "title": list(TITLE),
                   "widget": [0, 0, 144, 96]},
         "colours": {"paper": list(facts["paper"]), "ink": list(facts["ink"])},
-        "sounds": {"open": "menu_noteappear.wav", "close": "menu_notehide.wav", "move": "menu_scroll.wav",
-                   "select": "menu_flip_light.wav", "back": "paper_out.wav", "delete": "menu_rip.wav", "paper_in": "paper_in.wav"},
+        "sounds": {"open": snd("menu_noteappear.wav"), "close": snd("menu_notehide.wav"), "move": snd("menu_scroll.wav"),
+                   "select": snd("menu_flip_light.wav"), "back": snd("paper_out.wav"), "delete": snd("menu_rip.wav"), "paper_in": snd("paper_in.wav")},
         "sound_ids": {"menu_scroll": 282, "menu_noteappear": 283, "menu_notehide": 284, "paper_in": 17, "paper_out": 18,
                       "menu_flip_light": 569, "menu_rip": 571},
         "game_size": [480, 270],
@@ -608,6 +747,8 @@ def build(bundle_dir: str, quiet: bool = False) -> dict:
     }
     if browser:
         menu["browser"] = browser
+    if online:
+        menu["online"] = online
     mj = (json.dumps(menu, indent=1) + "\n").encode()
     with open(os.path.join(out_dir, "menu.json"), "wb") as f:
         f.write(mj)

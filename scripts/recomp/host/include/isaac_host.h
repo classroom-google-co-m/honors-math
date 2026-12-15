@@ -100,42 +100,52 @@ extern "C" {
  * it. They are host-written but guest-readable, and corrupting them breaks the
  * guest, not the runtime.
  */
-/* Round 24f grew the guest heap from 192 MiB to 768 MiB: the game preloads its
- * whole sound catalogue -- 1,557 WAV samples, 269 MB of PCM once the DLC
- * archives are mounted -- and the old arena ran out at 201 MB live.
+/* Round 24f grew the guest heap from 192 MiB to 768 MiB for the preloaded sound
+ * catalogue (1,557 WAV samples, 269 MB of PCM). Round 66 took it to 512 MiB and
+ * round 69 to 384 MiB. Round 127 (host_snd_lazy.c) detached all 1,538 unplayed
+ * sound buffers, dropping vanilla's post-boot live guest heap to 84.6 MiB and
+ * peak to 88.4 MiB (147.3 MiB across a 100-item / 30-floor Mother run).
  *
- * Round 66 took it to 512 MiB and round 69 to 384 on the engine's own evidence. The arena is
- * committed with the wasm memory, so its size is resident bytes on every
- * machine that opens the page, and the high-water report in host_shims_heap.c
- * peaks at 350.1 MiB -- the same figure after 900, 4,000 and 6,000 frames,
- * because the catalogue is nearly all of it and it is preloaded at boot. 512
- * leaves 162 MiB of deliberate headroom and takes INITIAL_MEMORY from 1088 MiB
- * to 832. The host base (-sGLOBAL_BASE) is 0x24000000; build_boot.py /
- * build_selftest.py carry the same number, recomp_rt.h's RECOMP_GUEST_LIMIT
- * matches it, and INITIAL_MEMORY clears it. */
-#define ISAAC_SHIM_BASE       0x1b000000u       /* one 16-byte slot per import */
-#define ISAAC_SHIM_STRIDE     16u
-#define ISAAC_TEB_VA          0x1a000000u       /* fake TEB                    */
-#define ISAAC_PEB_VA          0x1a001000u
-#define ISAAC_TLS_ARRAY_VA    0x1a002000u       /* TEB+0x2c expansion slots */
-#define ISAAC_TLS_BLOCK_VA    0x1a003000u       /* TLS block copy, index 0   */
-#define ISAAC_TLS_BLOCK_SIZE  0x400u
+ * Release 35 returns the fixed guest arena to 192 MiB and compacts the ~48.7 MiB
+ * of dead gaps between heap, stack, TEB/modules/handles, shims, and the 1 MiB
+ * guard so ISAAC_HOST_BASE_VA (-sGLOBAL_BASE) drops from 0x1c000000 (448 MiB)
+ * to 0x0d000000 (208 MiB, -240 MiB). Heavy mods and mega-runs overflow smoothly
+ * via Round 101 overflow segments in host_shims_heap.c. build_boot.py,
+ * build_selftest.py, recomp_rt.h (RECOMP_GUEST_LIMIT), and oracle_replay.c
+ * carry the same host base. */
+/* Release 39 (#41): compact the fixed guest arena from 192 MiB to 96 MiB
+ * (still >7.6 MiB above vanilla's 88.4 MiB boot peak post-Round 127) so
+ * ISAAC_HOST_BASE_VA (-sGLOBAL_BASE) drops from 0x0d000000 (208 MiB) to
+ * 0x07000000 (112 MiB, -96 MiB) and -sINITIAL_MEMORY halves from 256 MiB to
+ * 128 MiB (2,048 pages). 2 GB Android tablets (Fire HD KFTUWI) can now
+ * instantiate WebAssembly.Memory cleanly, while Mother / heavy mods overflow
+ * smoothly via g_isaac_ovf[64] in host_shims_heap.c. build_boot.py,
+ * build_selftest.py, recomp_rt.h (RECOMP_GUEST_LIMIT), and oracle_replay.c
+ * carry the same host base. */
 #define ISAAC_HEAP_VA         0x00d00000u       /* VirtualAlloc arena          */
-#define ISAAC_HEAP_SIZE       0x18000000u       /* 384 MiB                     */
-#define ISAAC_STACK_TOP_VA    0x19ff0000u       /* guest stack grows down      */
+#define ISAAC_HEAP_SIZE       0x06000000u       /* 96 MiB                      */
+#define ISAAC_STACK_TOP_VA    0x06e00000u       /* guest stack grows down      */
 #define ISAAC_STACK_SIZE      0x00100000u       /* PE StackReserve, measured   */
+
+#define ISAAC_TEB_VA          0x06e00000u       /* fake TEB                    */
+#define ISAAC_PEB_VA          0x06e01000u
+#define ISAAC_TLS_ARRAY_VA    0x06e02000u       /* TEB+0x2c expansion slots    */
+#define ISAAC_TLS_BLOCK_VA    0x06e03000u       /* TLS block copy, index 0     */
+#define ISAAC_TLS_BLOCK_SIZE  0x400u
 
 /* Module handles and kernel-object handles. Guest-side, because the guest holds
  * them, but in ranges nothing else uses so a stray handle is recognisable. */
-#define ISAAC_MODULE_BASE     0x1a010000u       /* HMODULE tokens, stride 0x1000 */
+#define ISAAC_MODULE_BASE     0x06e10000u       /* HMODULE tokens, stride 0x1000 */
 #define ISAAC_MODULE_STRIDE   0x1000u
-#define ISAAC_HANDLE_BASE     0x1a030000u       /* kernel objects, stride 16     */
+#define ISAAC_HANDLE_BASE     0x06e40000u       /* kernel objects, stride 16     */
 #define ISAAC_HANDLE_STRIDE   16u
+#define ISAAC_SHIM_BASE       0x06e80000u       /* one 16-byte slot per import   */
+#define ISAAC_SHIM_STRIDE     16u
 
-#define ISAAC_GUEST_LIMIT_VA  0x1bf00000u       /* nothing guest above this    */
-#define ISAAC_GUARD_VA        0x1bf00000u
+#define ISAAC_GUEST_LIMIT_VA  0x06f00000u       /* nothing guest above this    */
+#define ISAAC_GUARD_VA        0x06f00000u
 #define ISAAC_GUARD_SIZE      0x00100000u
-#define ISAAC_HOST_BASE_VA    0x1c000000u       /* -sGLOBAL_BASE=469762048     */
+#define ISAAC_HOST_BASE_VA    0x07000000u       /* -sGLOBAL_BASE=117440512     */
 
 /* Round 101: the guest heap's overflow segments (host_shims_heap.c). When the
  * arena below the limit is full, the allocator takes a segment from the host's
@@ -147,7 +157,7 @@ extern "C" {
  * A segment is guest memory in every sense but its address, so a pointer into
  * one has to pass the check below. Weak, so every build links whether or not
  * it carries the allocator; {lo, size} per segment. */
-#define ISAAC_OVF_MAX 16u
+#define ISAAC_OVF_MAX 64u
 __attribute__((weak)) uint32_t g_isaac_ovf_n;
 __attribute__((weak)) uint32_t g_isaac_ovf[ISAAC_OVF_MAX][2];
 
@@ -158,6 +168,28 @@ static inline int isaac_is_guest_va(uint32_t va) {
     for (uint32_t i = 0; i < g_isaac_ovf_n; ++i)
         if (va - g_isaac_ovf[i][0] < g_isaac_ovf[i][1]) return 1;
     return 0;
+}
+
+/* Exclusive end VA of the contiguous guest region containing `va`
+ * ([0, ISAAC_GUEST_LIMIT_VA) or one overflow segment g_isaac_ovf[i]), or 0
+ * when `va` is not guest memory. */
+static inline uint32_t isaac_guest_region_end(uint32_t va) {
+    if (va < ISAAC_GUEST_LIMIT_VA) return ISAAC_GUEST_LIMIT_VA;
+    for (uint32_t i = 0; i < g_isaac_ovf_n; ++i) {
+        const uint32_t s = g_isaac_ovf[i][0], n = g_isaac_ovf[i][1];
+        if (va - s < n) return s + n;
+    }
+    return 0u;
+}
+
+/* True if the non-wrapping byte range [va, va + len) lies wholly within ONE
+ * contiguous guest region (the fixed arena below ISAAC_GUEST_LIMIT_VA, OR a
+ * single overflow segment). Prevents ranges from bridging across host memory
+ * into an overflow segment or wrapping 32-bit addresses. */
+static inline int isaac_is_guest_range(uint32_t va, uint32_t len) {
+    if (!len) return isaac_is_guest_va(va);
+    const uint32_t end = isaac_guest_region_end(va);
+    return end != 0u && len <= end - va;
 }
 
 /* ------------------------------------------------------- guest accessors -- */
@@ -336,6 +368,7 @@ static inline const char *isaac_guest_cstr(uint32_t va, char *buf,
 extern uint32_t isaac_guest_alloc(uint32_t n);
 extern void     isaac_guest_free(uint32_t p);
 extern uint32_t isaac_guest_realloc(uint32_t p, uint32_t n);
+extern int      isaac_guest_shrink(uint32_t p, uint32_t keep);   /* round 127 */
 extern void isaac_guest_call(uint32_t va, isaac_cpu *cpu);
 
 /* THE INDIRECT-CALL CONTRACT (shared with scripts/recomp/lift/).
@@ -379,9 +412,17 @@ void isaac_glc_fbo_set_status(uint32_t target, uint32_t status);
 int  isaac_glc_loc_get(uint32_t prog, uint8_t kind, const char *name, int32_t *loc);
 void isaac_glc_loc_put(uint32_t prog, uint8_t kind, const char *name, int32_t loc);
 void isaac_glc_loc_flush(uint32_t prog);
+uint32_t isaac_glc_loc_gen(void);
 void isaac_glc_count_readpixels(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp);
 void isaac_glc_report(void);
 void isaac_glc_reset(void);
+int  isaac_fast_quad_pack_all(uint32_t self, uint32_t uvs_va, uint32_t quads_va, uint32_t count, uint32_t *out_dst);
+int  isaac_fast_quad_pack_verify_run(uint32_t self, uint32_t uvs_va, uint32_t quads_va, uint32_t count);
+void isaac_fast_quad_pack_verify_check(uint32_t lifted_dst);
+int  isaac_fast_quad_flush(uint32_t self, uint32_t *out_nbytes);
+int  isaac_fast_shader_bind_attribs(uint32_t shader, uint32_t base_ptr_va, uint32_t stride);
+int  isaac_fast_shader_unbind_attribs(uint32_t shader);
+void isaac_gl_fast_report(void);
 /* Round 49: stb_vorbis's imdct butterfly, bit-exact on guest memory (host_fastpath.c) */
 void isaac_fast_imdct_r_loop(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_t k_off, uint32_t a_va, uint32_t k1);
 void isaac_fast_imdct_r_loop_range(uint32_t lim, uint32_t e_va, uint32_t d0, uint32_t k_off, uint32_t *lo, uint32_t *len);
@@ -410,6 +451,49 @@ int  isaac_fast_entity_quad_pack(uint32_t frame, uint32_t quad, uint32_t uv,
 /* x87 ST0 -> int64 / int32 truncation, fisttp's result without the ISA gate (0x00af0800 / 0x00af0780) */
 int64_t isaac_fast_x87_trunc_i64(double d);
 int32_t isaac_fast_x87_trunc_i32(double d);
+/* Wave 2+3 fastpaths (host_fastpath.c / host_shims_forward.c) */
+int      isaac_fast_has_collectible(uint32_t self, int32_t id, uint32_t ignore_mod);
+int      isaac_fast_kage_alloc(isaac_cpu *s);
+int      isaac_fast_6a8120(float x, uint32_t *out);
+int      isaac_fast_get_render_z(uint32_t self, uint32_t *out);
+int      isaac_fast_sp_copy(uint32_t dst, uint32_t src);
+int      isaac_fast_sp_dtor(uint32_t self);
+int      isaac_fast_sp_assign(uint32_t dst, uint32_t src);
+void     isaac_fast_texmap_invalidate(void);
+int      isaac_fast_a66e30(uint32_t self, uint32_t tex_ptr);
+int      isaac_fast_roomdesc_init(uint32_t ptr, uint32_t count);
+int      isaac_fast_anm2_get_tex(uint32_t self, uint32_t out);
+int      isaac_fast_anm2_render_layer_skip(uint32_t layer, uint32_t frame, uint32_t anm2);
+void     isaac_fast_entity_quad_snap(uint32_t quad_va, uint32_t s1_bits, uint32_t s2_bits);
+int      isaac_fast_entitylist_find_z_slot(uint32_t list_va, uint32_t ent_va, uint32_t *out_idx);
+int      isaac_fast_vorbis_interleave(int32_t channels, uint32_t buf_va, int32_t num_c,
+                                      uint32_t data_pp, int32_t d_offset, int32_t len);
+typedef int (*isaac_vorbis_get8_fn)(isaac_cpu *cpu, uint32_t f_va);
+int      isaac_vorbis_guest_get8(isaac_cpu *cpu, uint32_t f_va);
+int      isaac_fast_vorbis_finish_frame(uint32_t f_va, int32_t len, int32_t left, int32_t right,
+                                        int32_t *ret_out);
+int      isaac_fast_vorbis_compute_floor1(uint32_t f_va, uint32_t map_va, int32_t ch, int32_t n,
+                                          uint32_t output_va, uint32_t finalY_va, int32_t *ret_out);
+int      isaac_fast_vorbis_decode_residue(uint32_t f_va, uint32_t res_bufs_va, int32_t ch,
+                                          int32_t n2, uint32_t rn, uint32_t dnd_va,
+                                          isaac_cpu *cpu, isaac_vorbis_get8_fn refill_fn);
+int      isaac_fast_vorbis_decode_packet_rest(uint32_t f_va, uint32_t len_out_va, uint32_t m_va,
+                                              int32_t left_start, int32_t left_end,
+                                              int32_t right_start, int32_t right_end,
+                                              uint32_t p_left_va, isaac_cpu *cpu,
+                                              isaac_vorbis_get8_fn refill_fn, int32_t *eax_out);
+void    *isaac_fast_vorbis_res_snap(uint32_t f_va, uint32_t out0_va, uint32_t out1_va, int32_t n2);
+void     isaac_fast_vorbis_res_restore(const void *vp);
+int      isaac_fast_vorbis_res_equal(const void *vp);
+void    *isaac_fast_vorbis_pkt_snap(uint32_t f_va, uint32_t len_out_va, uint32_t p_left_va,
+                                    uint32_t m_va);
+void     isaac_fast_vorbis_pkt_restore(const void *vp);
+int      isaac_fast_vorbis_pkt_equal(const void *vp);
+void     isaac_audio_pcm_to_f32(const uint8_t *pcm, uint32_t frames, int channels, int bits,
+                                float *ch0, float *ch1);
+void     isaac_audio_clock_invalidate(void);
+void     isaac_audio_clock_seed(double now_ms);
+uint64_t isaac_time_qpc_ns(void);
 int  isaac_editfile_gate(uint32_t menu_va);   /* round 52 */
 void isaac_gl_quad_census(uint32_t *quad_draws, uint32_t *other_blocks, uint32_t *pattern);   /* round 53 */
 
@@ -454,6 +538,29 @@ int    isaac_lazy_tex_materialize(uint32_t name, isaac_lazy_upload_fn up);
 void   isaac_lazy_tex_stats(uint32_t *pending, uint32_t *deferred, uint32_t *materialized, uint32_t *refused,
                             uint64_t *held, uint64_t *raw_pending);
 void   isaac_lazy_tex_report(void);
+/* Release 32 (host_gl_lazy.c / host_preload.c / host_shims_fs.c): zero-wait
+ * opportunistic per-floor seed/stage preloader + idle GPU texture drip. */
+typedef struct isaac_lazy_drip_stats {
+    uint32_t floor_gen;
+    uint32_t drip_count;
+    uint32_t drip_skipped_busy;
+    uint32_t drip_skipped_lowram;
+    uint64_t drip_bytes;
+    double   drip_ms;
+} isaac_lazy_drip_stats;
+void   isaac_gl_lazy_on_floor(uint32_t floor_gen);
+int    isaac_gl_lazy_drip(double frame_budget_remaining_ms);
+void   isaac_gl_lazy_drip_stats(isaac_lazy_drip_stats *out);
+int    isaac_preload_tick(void);
+void   isaac_preload_reset(void);
+int    isaac_fs_archive_lookup(const char *rel_path, const char **src_out,
+                               uint32_t *off_out, uint32_t *size_out);
+uint32_t isaac_fs_archive_file_size(const char *src);
+int    isaac_fs_window_resident(const char *src, uint32_t win_off);
+/* Release 33 (host_shims_win.c / host_lua.c): display-aware VSync pacing,
+ * interactive Win32 limiter bypass, and odd-frame Lua GC scheduling. */
+int    isaac_web_frame_limiter_skip(void);
+int    isaac_render_gate_next_is_heavy(void);
 /* round 118: an image the game's loader returned is kept past its last user (host_img_keep.c) */
 uint64_t isaac_gl_tex_image_bytes(void);
 void   isaac_img_keep_reset(uint64_t budget_bytes, double idle_ms);
@@ -482,6 +589,26 @@ void     isaac_snd_lazy_stats(uint32_t *pending, uint32_t *deferred, uint32_t *f
 void     isaac_snd_lazy_report(void);
 void     isaac_snd_verify_arm(void);
 void     isaac_snd_verify_set_mode(int on);
+/* Round 127: a recorded buffer gives its heap space back (detached) until it is
+ * first played; the alBufferData shim asks `source` where an upload's bytes are,
+ * guest_free calls `release` once a free is done. */
+uint32_t isaac_snd_lazy_source(isaac_cpu *cpu, uint32_t va, uint32_t n);
+void     isaac_snd_lazy_release(void);
+void     isaac_snd_lazy_set_detach(int on);
+uint32_t isaac_snd_lazy_detached(void);
+int      isaac_guest_mark_lazy(uint32_t p);
+extern uint32_t g_isaac_snd_scan_all;
+
+/* Issue #31 (host_shims_crt.c; lift_patches.py BLOCK_PATCHES): guard
+ * GameState / ItemPool / RerunState deserialization against modded or corrupt
+ * save streams so a bad gamestate*.dat can never hard-lock a save. */
+#define ISAAC_GAMESTATE_MAX_ELEMS  (1u << 20)
+#define ISAAC_GAMESTATE_MAX_BYTES  (16u << 20)
+int      isaac_gamestate_count_ok(uint32_t site_va, uint32_t read_bytes,
+                                  uint32_t count, uint32_t elem_bytes);
+void     isaac_gamestate_load_reject(uint32_t site_va, const char *what);
+uint32_t isaac_gamestate_rejects(void);
+void     isaac_gamestate_reset_rejects(void);
 
 #ifdef __cplusplus
 }
