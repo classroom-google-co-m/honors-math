@@ -75,7 +75,7 @@ titleLogo.decoding = 'async';
 titleLogo.draggable = false;
 titleLogo.hidden = true;
 titleLogo.src = new URL('./newlogo.png', document.baseURI).href;
-titleLogo.style.cssText = 'position:absolute;z-index:5;left:50%;top:23%;width:52%;max-height:25%;height:auto;object-fit:contain;transform:translate(-50%,-50%);pointer-events:none;image-rendering:auto;';
+titleLogo.style.cssText = 'position:absolute;z-index:5;left:50%;top:23%;width:52%;max-height:25%;height:auto;object-fit:contain;transform:translate(-50%,-50%);pointer-events:none;image-rendering:pixelated;image-rendering:crisp-edges;';
 canvas.closest('#stage')?.appendChild(titleLogo);
 // opt-in chrome (round 51): ?stats=1 shows the live status line, ?saves=1 the
 // saves button; the page is otherwise the game alone, and a click anywhere
@@ -1209,7 +1209,7 @@ let lastView = '', stillPolls = 0;
 const watchScreen = () => setInterval(() => {
   // still for two polls running: a pan can hold one position across a single poll
   const screen = readMenuId(), view = menuView();
-  titleLogo.hidden = screen !== 1;
+  titleLogo.hidden = screen !== 1 || window.isaacTitleLogoModSeeded === true;
   stillPolls = view === lastView ? stillPolls + 1 : 0;
   const still = stillPolls >= 2;
   lastStill = still;
