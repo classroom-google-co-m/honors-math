@@ -59,6 +59,7 @@ MANIFEST_FORMAT = "isaac-recomp-dist/1"
 INDEX_NAME = "instance_index.json"
 INSTANCE_DIR = "instance"
 PAGE_FILES = ("play.html", "play.mjs", "boot_web.mjs", "gamepad.mjs", "menu_overlay.mjs", "zip.mjs", "mod_browser.mjs", "mods.mjs", "touch_input.mjs", "touch_game.mjs", "touch_keyboard.mjs", "touch_controls.mjs", "coop.mjs", "coop_menu.mjs")
+STATIC_FILES = ("newlogo.png",)  # root page asset used by the native-title overlay
 TRAIL_NAME = "boot-trail.json"       # round 59: the boot trail a drive_boot.mjs run left, shipped for first visits (--trail)
 MODULE_FILES = ("boot.mjs", "boot.wasm")
 SEGS_NAME = "isaac.segs.bin"
@@ -337,6 +338,7 @@ def cmd_build(args) -> int:
     missing = [os.path.join(module_dir, f) for f in MODULE_FILES if not os.path.isfile(os.path.join(module_dir, f))]
     missing += [] if os.path.isfile(segs) else [segs]
     missing += [os.path.join(web, f) for f in PAGE_FILES if not os.path.isfile(os.path.join(web, f))]
+    missing += [os.path.join(ROOT, f) for f in STATIC_FILES if not os.path.isfile(os.path.join(ROOT, f))]
     if missing:
         print("missing input(s):")
         for m in missing:
@@ -378,6 +380,8 @@ def cmd_build(args) -> int:
 
     for f in PAGE_FILES:
         add(f, os.path.join(web, f), "page", link=False)
+    for f in STATIC_FILES:
+        add(f, os.path.join(ROOT, f), "page", link=False)
     if loader_path is not None:
         add(portable_tool.LOADER_GIF_NAME, loader_path, "page", link=False)
         page_path = os.path.join(dist, "play.html")
@@ -558,7 +562,7 @@ def check_dist(dist: str, quick: bool = False) -> tuple[list[str], list[str], di
                 notes.append("sibling: %s not verified (no brotli module here)" % srel)
             elif hashlib.sha256(decoded).hexdigest() != e["sha256"]:
                 problems.append("sibling: %s does not decode to its source" % srel)
-    for f in PAGE_FILES + MODULE_FILES + (SEGS_NAME, INDEX_NAME):
+    for f in PAGE_FILES + STATIC_FILES + MODULE_FILES + (SEGS_NAME, INDEX_NAME):
         if f not in listed:
             problems.append("not listed: %s" % f)
     for rel in walk_files(dist):
