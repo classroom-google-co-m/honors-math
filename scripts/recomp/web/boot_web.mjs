@@ -2108,8 +2108,8 @@ try {
       const logoBytes = new Uint8Array(await response.arrayBuffer());
       const enc = new TextEncoder();
       const files = [
-        ['metadata.xml', enc.encode('<?xml version="1.0" encoding="UTF-8"?>\\n<metadata>\\n  <name>Browser Title Logo</name>\\n  <directory>browser-title-logo</directory>\\n  <description>Replacement title logo supplied by this browser build.</description>\\n  <version>1</version>\\n</metadata>\\n')],
-        ['main.lua', enc.encode('-- Browser supplied title logo resource override.\\n')],
+        ['metadata.xml', enc.encode('<?xml version="1.0" encoding="UTF-8"?>\n<metadata>\n  <name>Browser Title Logo</name>\n  <directory>browser-title-logo</directory>\n  <description>Replacement title logo supplied by this browser build.</description>\n  <version>1</version>\n</metadata>\n')],
+        ['main.lua', enc.encode('-- Browser supplied title logo resource override.\n')],
         ['resources/gfx/ui/main menu/logo.png', logoBytes],
       ];
       const roots = [
