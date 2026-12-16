@@ -915,18 +915,26 @@ export function createMenuScene({
     logoLayerId = null;
     const logo = textureMap.get('custom-title-logo');
     if (logo && composition.length) {
-      const named = composition.filter((layer) => /logo|title/i.test(layer.layerName));
-      const candidates = named.length ? named : composition;
-      const target = candidates
+      /* The shipped title sheet has two same-sized logo layers: LogoShadow
+       * is drawn first, then Logo. Aspect-ratio matching alone ties them and
+       * picks the shadow, leaving the original Logo over the replacement.
+       * Prefer the exact visible Logo layer; only use a non-shadow fallback
+       * for other title-menu ANM2 variants. */
+      const visibleLogo = composition.find((layer) =>
+        layer.layerName.trim().toLowerCase() === 'logo' && layer.dst[2] > 0 && layer.dst[3] > 0);
+      const candidates = composition.filter((layer) =>
+        /logo|title/i.test(layer.layerName) && !/shadow/i.test(layer.layerName));
+      const target = visibleLogo || candidates
         .filter((layer) => layer.dst[2] > 0 && layer.dst[3] > 0)
         .map((layer) => ({
           layer,
           score: Math.abs(Math.log((layer.src[2] / layer.src[3]) / (logo.width / logo.height))),
         }))
         .sort((a, b) => a.score - b.score)[0];
-      if (target && (named.length || target.score < 0.45)) {
-        logoLayerId = target.layer.layerId;
-        say(`custom logo replaces ANM2 layer ${target.layer.layerName} (${target.layer.src[2]}x${target.layer.src[3]})`);
+      if (target && (visibleLogo || target.score < 0.45)) {
+        logoLayerId = visibleLogo ? visibleLogo.layerId : target.layer.layerId;
+        const layerName = visibleLogo ? visibleLogo.layerName : target.layer.layerName;
+        say(`custom logo replaces ANM2 layer ${layerName} (${logo.width}x${logo.height}, full image)`);
       } else {
         say('custom logo not drawn: no title/logo layer with a matching aspect ratio');
       }
@@ -1039,6 +1047,10 @@ export function createMenuScene({
 
       /* --- 1. real anm2 composition (real sheets, real rects) ---------- */
       for (const layer of composition) {
+        /* The replacement has no separate shadow sprite. Hide the original
+         * LogoShadow sheet frame so it cannot cover or ghost the new artwork. */
+        if (logoLayerId !== null && /shadow/i.test(layer.layerName)
+          && /logo|title/i.test(layer.layerName)) continue;
         const isCustomLogo = logoLayerId !== null && layer.layerId === logoLayerId;
         let logoDst = layer.dst;
         if (isCustomLogo) {
