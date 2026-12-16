@@ -745,7 +745,6 @@ function nameCandidates(name) {
  * @param {string}   [opts.animation='Idle'] animation name in titlemenu.anm2
  * @param {string}   [opts.fontName='upheaval']
  * @param {number}   [opts.textScale=ANM2_UNIT_SCALE]
- * @param {Uint8Array|null} [opts.logoBytes] optional replacement title logo PNG
  */
 export function createMenuScene({
   readFile,
@@ -754,7 +753,6 @@ export function createMenuScene({
   animation = 'Idle',
   fontName = DEFAULT_FONT,
   textScale = ANM2_UNIT_SCALE,
-  logoBytes = null,
 } = {}) {
   if (typeof readFile !== 'function') throw new Error('createMenuScene: readFile is required');
 
@@ -786,7 +784,6 @@ export function createMenuScene({
   let font = null;
   let fontPageKeys = [];
   let cursorKey = null;
-  let logoLayerId = null;
   let composition = [];
   let compositionT = null;
   let state = normalizeMenuState(null);
@@ -837,9 +834,6 @@ export function createMenuScene({
   async function load() {
     if (loadPromise) return loadPromise;
     loadPromise = (async () => {
-      /* --- optional project title logo --------------------------------- */
-      if (logoBytes) registerTexture('custom-title-logo', 'web/assets/newlogo.png', logoBytes);
-
       /* --- titlemenu.anm2 + its spritesheets ---------------------------- */
       const anm2File = await tryRead(TITLE_ANM2);
       if (anm2File) {
@@ -912,33 +906,6 @@ export function createMenuScene({
 
   function rebuildComposition(t) {
     composition = anm2 ? anm2Composition(anm2, animation, t) : [];
-    logoLayerId = null;
-    const logo = textureMap.get('custom-title-logo');
-    if (logo && composition.length) {
-      /* The shipped title sheet has two same-sized logo layers: LogoShadow
-       * is drawn first, then Logo. Aspect-ratio matching alone ties them and
-       * picks the shadow, leaving the original Logo over the replacement.
-       * Prefer the exact visible Logo layer; only use a non-shadow fallback
-       * for other title-menu ANM2 variants. */
-      const visibleLogo = composition.find((layer) =>
-        layer.layerName.trim().toLowerCase() === 'logo' && layer.dst[2] > 0 && layer.dst[3] > 0);
-      const candidates = composition.filter((layer) =>
-        /logo|title/i.test(layer.layerName) && !/shadow/i.test(layer.layerName));
-      const target = visibleLogo || candidates
-        .filter((layer) => layer.dst[2] > 0 && layer.dst[3] > 0)
-        .map((layer) => ({
-          layer,
-          score: Math.abs(Math.log((layer.src[2] / layer.src[3]) / (logo.width / logo.height))),
-        }))
-        .sort((a, b) => a.score - b.score)[0];
-      if (target && (visibleLogo || target.score < 0.45)) {
-        logoLayerId = visibleLogo ? visibleLogo.layerId : target.layer.layerId;
-        const layerName = visibleLogo ? visibleLogo.layerName : target.layer.layerName;
-        say(`custom logo replaces ANM2 layer ${layerName} (${logo.width}x${logo.height}, full image)`);
-      } else {
-        say('custom logo not drawn: no title/logo layer with a matching aspect ratio');
-      }
-    }
     compositionT = t;
     stats.compositionLayers = composition.length;
   }
@@ -1047,25 +1014,12 @@ export function createMenuScene({
 
       /* --- 1. real anm2 composition (real sheets, real rects) ---------- */
       for (const layer of composition) {
-        /* The replacement has no separate shadow sprite. Hide the original
-         * LogoShadow sheet frame so it cannot cover or ghost the new artwork. */
-        if (logoLayerId !== null && /shadow/i.test(layer.layerName)
-          && /logo|title/i.test(layer.layerName)) continue;
-        const isCustomLogo = logoLayerId !== null && layer.layerId === logoLayerId;
-        let logoDst = layer.dst;
-        if (isCustomLogo) {
-          const logo = textureMap.get('custom-title-logo');
-          const scale = Math.min(layer.dst[2] / logo.width, layer.dst[3] / logo.height);
-          const width = logo.width * scale;
-          const height = logo.height * scale;
-          logoDst = [layer.dst[0] + (layer.dst[2] - width) / 2, layer.dst[1] + (layer.dst[3] - height) / 2, width, height];
-        }
         const cmd = sprite(
-          isCustomLogo ? 'custom-title-logo' : `sheet:${layer.spritesheetId}`,
-          isCustomLogo ? [0, 0, textureMap.get('custom-title-logo').width, textureMap.get('custom-title-logo').height] : layer.src,
-          logoDst,
+          `sheet:${layer.spritesheetId}`,
+          layer.src,
+          layer.dst,
           layer.color,
-          isCustomLogo ? 'custom:title-logo' : `anm2:${layer.layerName}`,
+          `anm2:${layer.layerName}`,
           {
             layerId: layer.layerId,
             spritesheetPath: layer.spritesheetPath,
