@@ -496,17 +496,8 @@ try {
   let menuScene = null;
   try {
     const { createMenuScene } = await import('./menu-scene.js');
-    let customLogoBytes = null;
-    try {
-      const logoResponse = await fetch(new URL('../assets/newlogo.png', import.meta.url), { cache: 'no-cache' });
-      if (!logoResponse.ok) throw new Error(`HTTP ${logoResponse.status}`);
-      customLogoBytes = new Uint8Array(await logoResponse.arrayBuffer());
-    } catch (e) {
-      log(`custom title logo unavailable: ${e.message}`);
-    }
     menuScene = createMenuScene({
       readFile: (path) => Module.FS.readFile(path),
-      logoBytes: customLogoBytes,
       log: (m) => log(`menu-scene: ${m}`),
       root: VIRTUAL_ROOTS.resources,
     });
