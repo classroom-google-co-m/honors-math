@@ -991,8 +991,14 @@ export function createRenderGlHost({
     if (!stats.glReady || !gl || !glRes) return 0;
     let draws = 0;
     const batch = [];
+    let batchTextureKey = null;
     const flushBatch = () => {
       if (!batch.length) return;
+      const textureEntry = batchTextureKey == null ? null : textures.get(batchTextureKey);
+      const texture = textureEntry?.glTexture ?? null;
+      if (gl.activeTexture) gl.activeTexture(gl.TEXTURE0);
+      if (gl.bindTexture) gl.bindTexture(gl.TEXTURE_2D, texture);
+      if (glRes.uUseTex) gl.uniform1f(glRes.uUseTex, texture ? 1 : 0);
       const floats = new Float32Array(batch.length * FLOATS_PER_QUAD);
       let o = 0;
       for (const q of batch) {
@@ -1020,6 +1026,7 @@ export function createRenderGlHost({
       gl.drawArrays(gl.TRIANGLES, 0, batch.length * 6);
       draws += 1;
       batch.length = 0;
+      batchTextureKey = null;
     };
 
     gl.useProgram(glRes.prog);
@@ -1029,7 +1036,6 @@ export function createRenderGlHost({
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     if (glRes.uInternal) gl.uniform2f(glRes.uInternal, iw, ih);
     if (glRes.uTransform) gl.uniform4f(glRes.uTransform, 1, 1, 0, 0);
-    if (glRes.uUseTex) gl.uniform1f(glRes.uUseTex, 0);
     if (glRes.uTex) gl.uniform1i(glRes.uTex, 0);
 
     for (const c of commands) {
@@ -1056,6 +1062,9 @@ export function createRenderGlHost({
         flushBatch();
         if (glRes.uTransform) gl.uniform4f(glRes.uTransform, c.sx ?? 1, c.sy ?? 1, c.tx ?? 0, c.ty ?? 0);
       } else if (c.op === "quad") {
+        const textureKey = c.tex ?? null;
+        if (batch.length && textureKey !== batchTextureKey) flushBatch();
+        if (!batch.length) batchTextureKey = textureKey;
         batch.push(c);
       } else if (c.op === "flush") {
         flushBatch();
@@ -1063,6 +1072,8 @@ export function createRenderGlHost({
     }
     flushBatch();
     gl.disable(gl.SCISSOR_TEST);
+    if (gl.activeTexture) gl.activeTexture(gl.TEXTURE0);
+    if (gl.bindTexture) gl.bindTexture(gl.TEXTURE_2D, null);
     gl.useProgram(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     if (glRes.vao) gl.bindVertexArray(null);
@@ -1111,7 +1122,45 @@ export function createRenderGlHost({
       height: size.height,
       premultiplied: !!opts.premultiplied,
       bytes,
+      glTexture: null,
     };
+    if (stats.glReady && gl && typeof gl.createTexture === "function"
+      && typeof gl.texImage2D === "function" && typeof createImageBitmap === "function") {
+      let bitmap = null;
+      let texture = null;
+      try {
+        bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }), {
+          premultiplyAlpha: "none",
+        });
+        texture = gl.createTexture();
+        if (!texture) throw new Error("createTexture returned null");
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        if (gl.pixelStorei) {
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+          if (gl.UNPACK_COLORSPACE_CONVERSION_WEBGL !== undefined && gl.NONE !== undefined) {
+            gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+          }
+        }
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+        entry.glTexture = texture;
+      } catch (err) {
+        if (texture) {
+          try { gl.deleteTexture(texture); } catch { /* context may be lost */ }
+        }
+        entry.ready = false;
+        entry.error = err && err.message ? err.message : String(err);
+        stats.textureFailures += 1;
+      } finally {
+        if (bitmap && typeof bitmap.close === "function") bitmap.close();
+        if (gl.bindTexture) gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+    }
     textures.set(String(key), entry);
     stats.textureUploads += 1;
     return entry;
@@ -1135,6 +1184,12 @@ export function createRenderGlHost({
         if (glRes.vbo && gl.deleteBuffer) gl.deleteBuffer(glRes.vbo);
         if (glRes.prog && gl.deleteProgram) gl.deleteProgram(glRes.prog);
         if (glRes.vao && gl.deleteVertexArray) gl.deleteVertexArray(glRes.vao);
+        if (gl.deleteTexture) {
+          for (const entry of textures.values()) {
+            if (entry.glTexture) gl.deleteTexture(entry.glTexture);
+            entry.glTexture = null;
+          }
+        }
       }
     } catch { /* ignore */ }
     glRes = null;
